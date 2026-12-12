@@ -323,6 +323,7 @@ public class HashBuilderOperator
         checkState(index != null, "index is null");
         long outerPositionTrackerSizeInBytes = lookupSourceFactory.getOuterPositionTrackerSizeInBytes(index.getPositionCount());
         ListenableFuture<Void> reserved = localUserMemoryContext.setBytes(index.getEstimatedMemoryRequiredToCreateLookupSource(
+                operatorContext.getSession(),
                 hashArraySizeSupplier,
                 sortChannel,
                 hashChannels) + outerPositionTrackerSizeInBytes);

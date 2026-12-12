@@ -506,6 +506,7 @@ public class HashBuilderOperator
         // Outer join does not support spill, so the tracker bytes never land in revocable memory
         verify(outerPositionTrackerSizeInBytes == 0 || !spillEnabled);
         long memoryRequired = index.getEstimatedMemoryRequiredToCreateLookupSource(
+                operatorContext.getSession(),
                 hashArraySizeSupplier,
                 sortChannel,
                 hashChannels) + outerPositionTrackerSizeInBytes;
@@ -627,6 +628,7 @@ public class HashBuilderOperator
         }
 
         ListenableFuture<Void> reserved = localUserMemoryContext.setBytes(index.getEstimatedMemoryRequiredToCreateLookupSource(
+                operatorContext.getSession(),
                 hashArraySizeSupplier,
                 sortChannel,
                 hashChannels));

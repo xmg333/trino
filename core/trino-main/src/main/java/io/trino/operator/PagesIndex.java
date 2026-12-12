@@ -61,6 +61,8 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
 import static io.trino.operator.SyntheticAddress.decodePosition;
 import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
@@ -643,6 +645,22 @@ public class PagesIndex
                 return page;
             }
         };
+    }
+
+    public long getEstimatedMemoryRequiredToCreateLookupSource(
+            Session session,
+            HashArraySizeSupplier hashArraySizeSupplier,
+            OptionalInt sortChannel,
+            List<Integer> joinChannels)
+    {
+        long bytes = getEstimatedMemoryRequiredToCreateLookupSource(hashArraySizeSupplier, sortChannel, joinChannels);
+        if (getSingleBigintJoinChannel(joinChannels, types).isPresent() &&
+                positionCount <= IncrementalLoadFactorHashArraySizeSupplier.THRESHOLD_50 &&
+                RapidsBackend.forSession(session).isPresent()) {
+            // Reserve room for a chain head and a build key per distinct non-null value.
+            bytes += sizeOfIntArray(positionCount) + sizeOfLongArray(positionCount);
+        }
+        return bytes;
     }
 
     public long getEstimatedMemoryRequiredToCreateLookupSource(

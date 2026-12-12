@@ -17,14 +17,18 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.trino.operator.HashArraySizeSupplier;
 import io.trino.operator.PagesHashStrategy;
+import io.trino.operator.RapidsBackend;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongArrays;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -58,6 +62,9 @@ public final class BigintPagesHash
     private final int[] keys;
     private final long[] values;
     private final long size;
+    private final Optional<RapidsBackend> backend;
+    private final int[] heads;
+    private final long[] build;
 
     public BigintPagesHash(
             LongArrayList addresses,
@@ -65,8 +72,10 @@ public final class BigintPagesHash
             PositionLinks.FactoryBuilder positionLinks,
             HashArraySizeSupplier hashArraySizeSupplier,
             List<Page> pages,
-            int joinChannel)
+            int joinChannel,
+            Optional<RapidsBackend> backend)
     {
+        this.backend = backend;
         this.addresses = requireNonNull(addresses, "addresses is null");
         this.pagesHashStrategy = requireNonNull(pagesHashStrategy, "pagesHashStrategy is null");
         requireNonNull(pages, "pages is null");
@@ -95,8 +104,15 @@ public final class BigintPagesHash
             indexPages(addresses, positionLinks, stepBeginPosition, stepSize);
         }
 
+        // Preserve one chain head per non-null key. Trino resolves duplicates and additional predicates.
+        heads = backend.isPresent() ? Arrays.stream(keys).filter(index -> index >= 0).toArray() : IntArrays.EMPTY_ARRAY;
+        build = backend.isPresent() ? new long[heads.length] : LongArrays.EMPTY_ARRAY;
+        for (int index = 0; index < heads.length; index++) {
+            build[index] = values[heads[index]];
+        }
+
         size = sizeOf(addresses.elements()) + pagesHashStrategy.getSizeInBytes() +
-                sizeOf(keys) + sizeOf(values);
+                sizeOf(keys) + sizeOf(values) + (backend.isPresent() ? sizeOf(heads) + sizeOf(build) : 0);
     }
 
     private void indexPages(LongArrayList addresses, PositionLinks.FactoryBuilder positionLinks, int stepBeginPosition, int stepSize)
@@ -180,6 +196,10 @@ public final class BigintPagesHash
         checkArgument(hashChannelsPage.getChannelCount() == 1, "Multiple channel page passed to BigintPagesHash");
 
         int positionCount = positions.length;
+        if (backend.isPresent() && positionCount > 0 && !addresses.isEmpty()) {
+            return probe(backend.orElseThrow(), positions, hashChannelsPage.getBlock(0));
+        }
+
         long[] incomingValues = new long[positionCount];
         int[] hashPositions = new int[positionCount];
 
@@ -210,6 +230,21 @@ public final class BigintPagesHash
         // 10 - 15% of positions left. We search for them in a sequential order and update the result array.
         findRemainingPositions(incomingValues, hashPositions, result, remaining, remainingCount);
 
+        return result;
+    }
+
+    private int[] probe(RapidsBackend backend, int[] positions, Block block)
+    {
+        long[] probes = new long[positions.length];
+        for (int index = 0; index < positions.length; index++) {
+            probes[index] = BIGINT.getLong(block, positions[index]);
+        }
+        int[] result = backend.probe(build, probes);
+        for (int index = 0; index < result.length; index++) {
+            if (result[index] >= 0) {
+                result[index] = heads[result[index]];
+            }
+        }
         return result;
     }
 

@@ -224,6 +224,8 @@ public final class SystemSessionProperties
     public static final String PAGE_PARTITIONING_BUFFER_POOL_SIZE = "page_partitioning_buffer_pool_size";
     public static final String IDLE_WRITER_MIN_DATA_SIZE_THRESHOLD = "idle_writer_min_data_size_threshold";
     public static final String CLOSE_IDLE_WRITERS_TRIGGER_DURATION = "close_idle_writers_trigger_duration";
+    public static final String RAPIDS_ENABLED = "rapids_enabled";
+    public static final String RAPIDS_FILTER_ENABLED = "rapids_filter_enabled";
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
     public static final String ADAPTIVE_FILTER_REORDERING_ENABLED = "adaptive_filter_reordering_enabled";
     public static final String SPOOLING_ENABLED = "spooling_enabled";
@@ -1145,6 +1147,16 @@ public final class SystemSessionProperties
                         "Stop reading one side of a join once the other side turns out to be empty",
                         featuresConfig.isJoinShortCircuitEnabled(),
                         true),
+                booleanProperty(
+                        RAPIDS_ENABLED,
+                        "Use RAPIDS for supported filters, TopN, partial aggregation, join probes and local repartitioning",
+                        false,
+                        false),
+                booleanProperty(
+                        RAPIDS_FILTER_ENABLED,
+                        "Use the worker RAPIDS backend for supported BIGINT filters and column projections",
+                        false,
+                        false),
                 booleanProperty(
                         COLUMNAR_FILTER_EVALUATION_ENABLED,
                         "Enables columnar evaluation of filters",
@@ -2089,6 +2101,16 @@ public final class SystemSessionProperties
     public static Duration getCloseIdleWritersTriggerDuration(Session session)
     {
         return session.getSystemProperty(CLOSE_IDLE_WRITERS_TRIGGER_DURATION, Duration.class);
+    }
+
+    public static boolean isRapidsEnabled(Session session)
+    {
+        return session.getSystemProperty(RAPIDS_ENABLED, Boolean.class);
+    }
+
+    public static boolean isRapidsFilterEnabled(Session session)
+    {
+        return session.getSystemProperty(RAPIDS_FILTER_ENABLED, Boolean.class);
     }
 
     public static boolean isColumnarFilterEvaluationEnabled(Session session)

@@ -25,6 +25,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.HashGenerator;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.RapidsBackend;
 import io.trino.operator.output.SkewedPartitionRebalancer;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
@@ -200,7 +201,8 @@ public class LocalExchange
                         asPageConsumers(sources),
                         memoryManager,
                         createPartitionPagePreparer(partitioning, partitionChannels),
-                        partitionFunction);
+                        partitionFunction,
+                        RapidsBackend.forSession(session));
             };
         }
         else {

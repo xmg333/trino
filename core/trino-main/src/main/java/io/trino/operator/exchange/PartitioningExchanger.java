@@ -17,10 +17,12 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.RapidsBackend;
 import io.trino.spi.Page;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -35,14 +37,17 @@ class PartitioningExchanger
     private final Function<Page, Page> partitionedPagePreparer;
     private final PartitionFunction partitionFunction;
     private final IntArrayList[] partitionAssignments;
+    private final Optional<RapidsBackend> backend;
     private int[] partitions = new int[0];
 
     public PartitioningExchanger(
             List<Consumer<Page>> partitions,
             LocalExchangeMemoryManager memoryManager,
             Function<Page, Page> partitionPagePreparer,
-            PartitionFunction partitionFunction)
+            PartitionFunction partitionFunction,
+            Optional<RapidsBackend> backend)
     {
+        this.backend = backend;
         this.buffers = ImmutableList.copyOf(requireNonNull(partitions, "partitions is null"));
         this.memoryManager = requireNonNull(memoryManager, "memoryManager is null");
         this.partitionedPagePreparer = requireNonNull(partitionPagePreparer, "partitionPagePreparer is null");
@@ -63,6 +68,22 @@ class PartitioningExchanger
             partitions = new int[partitionPage.getPositionCount()];
         }
         partitionFunction.getPartitions(partitionPage, 0, partitionPage.getPositionCount(), partitions);
+        if (backend.isPresent() && page.getPositionCount() > 0) {
+            int[] order = backend.orElseThrow().partitionOrder(partitions, page.getPositionCount());
+            int start = 0;
+            while (start < order.length) {
+                int partition = partitions[order[start]];
+                int end = start + 1;
+                while (end < order.length && partitions[order[end]] == partition) {
+                    end++;
+                }
+                Page split = page.copyPositions(order, start, end - start);
+                memoryManager.updateMemoryUsage(split.getRetainedSizeInBytes());
+                buffers.get(partition).accept(split);
+                start = end;
+            }
+            return;
+        }
         for (int position = 0; position < partitionPage.getPositionCount(); position++) {
             partitionAssignments[partitions[position]].add(position);
         }

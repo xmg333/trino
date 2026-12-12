@@ -24,6 +24,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.RapidsBackend;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -166,7 +167,7 @@ public class PagePartitioner
             partitionPageByRow(page);
         }
         else {
-            partitionPageByColumn(page);
+            partitionPageByColumn(page, RapidsBackend.forSession(operatorContext.getSession()));
         }
         outputSizeInBytes += flushPositionsAppenders(false);
         updateMemoryUsage();
@@ -324,7 +325,12 @@ public class PagePartitioner
 
     public void partitionPageByColumn(Page page)
     {
-        IntArrayList[] partitionedPositions = partitionPositions(page);
+        partitionPageByColumn(page, Optional.empty());
+    }
+
+    private void partitionPageByColumn(Page page, Optional<RapidsBackend> backend)
+    {
+        IntArrayList[] partitionedPositions = partitionPositions(page, backend);
 
         for (int i = 0; i < partitionFunction.partitionCount(); i++) {
             IntArrayList partitionPositions = partitionedPositions[i];
@@ -335,7 +341,7 @@ public class PagePartitioner
         }
     }
 
-    private IntArrayList[] partitionPositions(Page page)
+    private IntArrayList[] partitionPositions(Page page, Optional<RapidsBackend> backend)
     {
         verify(page.getPositionCount() > 0, "position count is 0");
         IntArrayList[] partitionPositions = initPositions(page);
@@ -358,6 +364,15 @@ public class PagePartitioner
             // we need at least one Rle block since with no blocks partition function
             // can return a different value per invocation (e.g. RoundRobinBucketFunction)
             partitionBySingleRleValue(page, startPosition, partitionFunctionArgs, partitionPositions);
+        }
+        else if (backend.isPresent() && nullChannel == -1 && startPosition == 0) {
+            // Keep the connector's partition function, including bucket mapping and skew handling.
+            int rows = page.getPositionCount();
+            int[] partitions = new int[rows];
+            partitionFunction.getPartitions(partitionFunctionArgs, 0, rows, partitions);
+            for (int position : backend.orElseThrow().partitionOrder(partitions, rows)) {
+                partitionPositions[partitions[position]].add(position);
+            }
         }
         else {
             partitionGeneric(partitionFunctionArgs, startPosition, nullChannel != -1 ? Optional.of(page.getBlock(nullChannel)) : Optional.empty(), partitionPositions);

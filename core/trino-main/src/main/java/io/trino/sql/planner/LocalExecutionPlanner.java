@@ -79,6 +79,9 @@ import io.trino.operator.OutputSpoolingOperatorFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesSpatialIndexFactory;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.RapidsBackend;
+import io.trino.operator.RapidsBackend.Reduction;
+import io.trino.operator.RapidsFilterProjectOperator;
 import io.trino.operator.RowNumberOperator;
 import io.trino.operator.ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory;
 import io.trino.operator.SetBuilderOperator.SetBuilderOperatorFactory;
@@ -338,6 +341,8 @@ import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
+import static io.trino.SystemSessionProperties.isRapidsEnabled;
+import static io.trino.SystemSessionProperties.isRapidsFilterEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
@@ -1853,6 +1858,29 @@ public class LocalExecutionPlanner
                 sortOrders.add(node.getOrderingScheme().ordering(symbol));
             }
 
+            // A global top N can only contain candidates from the top N of each page.
+            // Keep the normal TopN operator to merge candidates across pages.
+            if (sortTypes.equals(List.of(BIGINT)) && node.getCount() > 0) {
+                Optional<RapidsBackend> backend = RapidsBackend.forSession(session);
+                if (backend.isPresent()) {
+                    int channel = getOnlyElement(sortChannels);
+                    SortOrder order = getOnlyElement(sortOrders);
+                    int limit = toIntExact(node.getCount());
+                    OperatorFactory candidates = new RapidsFilterProjectOperator.Factory(
+                            "RapidsTopNOperator",
+                            context.getNextOperatorId(),
+                            node.getId(),
+                            page -> {
+                                if (page.getPositionCount() <= limit) {
+                                    return page;
+                                }
+                                int[] positions = backend.orElseThrow().topN(page.getBlock(channel), order, limit);
+                                return page.copyPositions(positions, 0, limit);
+                            });
+                    source = new PhysicalOperation(candidates, source.getLayout(), source);
+                }
+            }
+
             OperatorFactory operator = TopNOperator.createOperatorFactory(
                     context.getNextOperatorId(),
                     node.getId(),
@@ -1989,10 +2017,57 @@ public class LocalExecutionPlanner
                 return planGlobalAggregation(node, source, context);
             }
 
+            if (isRapidsEnabled(session)) {
+                Optional<OperatorFactory> partial = rapidsPartialAggregation(node, source, context);
+                if (partial.isPresent()) {
+                    return new PhysicalOperation(partial.orElseThrow(), makeLayout(node), source);
+                }
+            }
+
             boolean spillEnabled = isSpillEnabled(session);
             DataSize unspillMemoryLimit = getAggregationOperatorUnspillMemoryLimit(session);
 
             return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+        }
+
+        private Optional<OperatorFactory> rapidsPartialAggregation(AggregationNode node, PhysicalOperation source, LocalExecutionPlanContext context)
+        {
+            if (node.getStep() != PARTIAL || node.getGroupingSetCount() != 1 || node.getGroupingKeys().size() != 1 ||
+                    !node.getGroupingKeys().getFirst().type().equals(BIGINT) || node.isStreamable() ||
+                    node.getGroupIdSymbol().isPresent() || node.getAggregations().size() != 1) {
+                return Optional.empty();
+            }
+            Entry<Symbol, Aggregation> entry = getOnlyElement(node.getAggregations().entrySet());
+            Aggregation aggregation = entry.getValue();
+            if (!entry.getKey().type().equals(BIGINT) || aggregation.isDistinct() || aggregation.getFilter().isPresent() ||
+                    aggregation.getMask().isPresent() || aggregation.getOrderingScheme().isPresent() ||
+                    aggregation.getArguments().size() > 1 ||
+                    !aggregation.getArguments().stream().allMatch(argument -> argument instanceof Reference && argument.type().equals(BIGINT))) {
+                return Optional.empty();
+            }
+
+            var function = aggregation.getResolvedFunction().name();
+            Reduction reduction;
+            if (function.equals(builtinFunctionName("count"))) {
+                reduction = Reduction.COUNT;
+            }
+            else if (function.equals(builtinFunctionName("min"))) {
+                reduction = Reduction.MIN;
+            }
+            else if (function.equals(builtinFunctionName("max"))) {
+                reduction = Reduction.MAX;
+            }
+            else {
+                return Optional.empty();
+            }
+
+            int key = source.symbolToChannel(node.getGroupingKeys().getFirst());
+            Optional<Integer> value = aggregation.getArguments().stream().findFirst().map(Symbol::from).map(source::symbolToChannel);
+            return RapidsBackend.forSession(session).map(backend -> new RapidsFilterProjectOperator.Factory(
+                    "RapidsPartialAggregationOperator",
+                    context.getNextOperatorId(),
+                    node.getId(),
+                    page -> backend.aggregate(page.getBlock(key), reduction, value.map(page::getBlock))));
         }
 
         @Override
@@ -2107,6 +2182,18 @@ public class LocalExecutionPlanner
             List<Expression> projections = new ArrayList<>();
             for (Symbol symbol : outputSymbols) {
                 projections.add(assignments.get(symbol));
+            }
+
+            if ((isRapidsEnabled(session) || isRapidsFilterEnabled(session)) && filterExpression.isPresent() && dynamicFilter == DynamicFilter.EMPTY) {
+                var processor = RapidsFilterProjectOperator.processor(filterExpression.get(), projections, sourceLayout);
+                if (processor.isPresent()) {
+                    // Preserve the connector's column order and split handling when separating a fused scan.
+                    if (sourceNode instanceof TableScanNode scan) {
+                        source = visitTableScan(scan, context);
+                    }
+                    OperatorFactory factory = new RapidsFilterProjectOperator.Factory("RapidsFilterProjectOperator", context.getNextOperatorId(), planNodeId, processor.get());
+                    return new PhysicalOperation(factory, outputMappings, source);
+                }
             }
 
             try {

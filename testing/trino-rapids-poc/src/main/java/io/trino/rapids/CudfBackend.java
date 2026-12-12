@@ -1,0 +1,214 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.rapids;
+
+import ai.rapids.cudf.ColumnVector;
+import ai.rapids.cudf.ColumnView;
+import ai.rapids.cudf.Cuda;
+import ai.rapids.cudf.DType;
+import ai.rapids.cudf.GatherMap;
+import ai.rapids.cudf.GroupByAggregation;
+import ai.rapids.cudf.GroupByAggregationOnColumn;
+import ai.rapids.cudf.HostColumnVector;
+import ai.rapids.cudf.NullPolicy;
+import ai.rapids.cudf.OrderByArg;
+import ai.rapids.cudf.Rmm;
+import ai.rapids.cudf.RmmAllocationMode;
+import ai.rapids.cudf.Scalar;
+import ai.rapids.cudf.Table;
+import io.trino.operator.RapidsBackend;
+import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.connector.SortOrder;
+import io.trino.sql.ir.ComparisonOperator;
+
+import java.util.Arrays;
+import java.util.Optional;
+
+import static io.trino.spi.type.BigintType.BIGINT;
+
+public final class CudfBackend
+        implements RapidsBackend
+{
+    private static final System.Logger LOG = System.getLogger(CudfBackend.class.getName());
+    private static final boolean AVAILABLE = detectDevice();
+
+    private static boolean detectDevice()
+    {
+        try {
+            if (Cuda.getDeviceCount() == 0 || Rmm.isInitialized()) {
+                return false;
+            }
+            Cuda.setDevice(0);
+            long poolBytes = Long.getLong("trino.rapids.pool-bytes", 512L << 20);
+            if (poolBytes <= 0 || poolBytes % 256 != 0) {
+                throw new IllegalArgumentException("RAPIDS pool size must be a positive multiple of 256 bytes");
+            }
+            Rmm.initialize(RmmAllocationMode.POOL, null, poolBytes);
+            return true;
+        }
+        catch (LinkageError | RuntimeException failure) {
+            LOG.log(System.Logger.Level.WARNING, "RAPIDS unavailable on this worker", failure);
+            return false;
+        }
+    }
+
+    @Override
+    public boolean available()
+    {
+        return AVAILABLE;
+    }
+
+    @Override
+    public int[] select(Block keys, ComparisonOperator operator, long value)
+    {
+        try (ColumnVector input = upload(keys);
+                Scalar threshold = Scalar.fromLong(value);
+                ColumnVector mask = compare(input, operator, threshold);
+                Scalar zero = Scalar.fromInt(0);
+                ColumnVector indices = ColumnVector.sequence(zero, keys.getPositionCount());
+                Table positions = new Table(indices);
+                Table selected = positions.filter(mask);
+                HostColumnVector result = selected.getColumn(0).copyToHost()) {
+            return positions(result);
+        }
+    }
+
+    private static int[] positions(HostColumnVector result)
+    {
+        int[] output = new int[Math.toIntExact(result.getRowCount())];
+        for (int index = 0; index < output.length; index++) {
+            output[index] = result.getInt(index);
+        }
+        return output;
+    }
+
+    @Override
+    public Page aggregate(Block keys, Reduction reduction, Optional<Block> counted)
+    {
+        GroupByAggregationOnColumn operation = switch (reduction) {
+            case COUNT -> counted.isEmpty()
+                    ? GroupByAggregation.count(NullPolicy.INCLUDE).onColumn(0)
+                    : GroupByAggregation.count(NullPolicy.EXCLUDE).onColumn(1);
+            case MIN -> GroupByAggregation.min().onColumn(1);
+            case MAX -> GroupByAggregation.max().onColumn(1);
+        };
+        try (ColumnVector groups = upload(keys);
+                ColumnVector values = counted.map(CudfBackend::upload).orElse(null);
+                Table input = values == null ? new Table(groups) : new Table(groups, values);
+                Table result = input.groupBy(0).aggregate(operation);
+                HostColumnVector groupKeys = result.getColumn(0).copyToHost();
+                HostColumnVector states = result.getColumn(1).copyToHost()) {
+            int size = Math.toIntExact(result.getRowCount());
+            BlockBuilder groupOutput = BIGINT.createFixedSizeBlockBuilder(size);
+            BlockBuilder stateOutput = BIGINT.createFixedSizeBlockBuilder(size);
+            for (int row = 0; row < size; row++) {
+                if (groupKeys.isNull(row)) {
+                    groupOutput.appendNull();
+                }
+                else {
+                    BIGINT.writeLong(groupOutput, groupKeys.getLong(row));
+                }
+                if (states.isNull(row)) {
+                    stateOutput.appendNull();
+                }
+                else {
+                    BIGINT.writeLong(stateOutput, reduction == Reduction.COUNT ? states.getInt(row) : states.getLong(row));
+                }
+            }
+            return new Page(groupOutput.build(), stateOutput.build());
+        }
+    }
+
+    @Override
+    public int[] topN(Block keys, SortOrder order, int limit)
+    {
+        boolean nullSmallest = order.isAscending() == order.isNullsFirst();
+        OrderByArg sort = order.isAscending() ? OrderByArg.asc(0, nullSmallest) : OrderByArg.desc(0, nullSmallest);
+        try (ColumnVector input = upload(keys);
+                Scalar zero = Scalar.fromInt(0);
+                ColumnVector indices = ColumnVector.sequence(zero, keys.getPositionCount());
+                Table table = new Table(input, indices);
+                ColumnVector sorted = table.sortOrder(sort, OrderByArg.asc(1));
+                HostColumnVector host = sorted.copyToHost()) {
+            return Arrays.copyOf(positions(host), limit);
+        }
+    }
+
+    @Override
+    public int[] probe(long[] build, long[] probes)
+    {
+        if (build.length == 0) {
+            int[] misses = new int[probes.length];
+            Arrays.fill(misses, -1);
+            return misses;
+        }
+        try (ColumnVector left = ColumnVector.fromLongs(probes);
+                ColumnVector right = ColumnVector.fromLongs(build);
+                Table probeTable = new Table(left);
+                Table buildTable = new Table(right);
+                GatherMap matches = probeTable.leftDistinctJoinGatherMap(buildTable, false);
+                ColumnView indices = matches.toColumnView(0, probes.length);
+                HostColumnVector host = indices.copyToHost()) {
+            int[] result = positions(host);
+            for (int row = 0; row < result.length; row++) {
+                if (result[row] < 0 || result[row] >= build.length) {
+                    result[row] = -1;
+                }
+            }
+            return result;
+        }
+    }
+
+    @Override
+    public int[] partitionOrder(int[] partitions, int rows)
+    {
+        try (ColumnVector ids = ColumnVector.fromInts(Arrays.copyOf(partitions, rows));
+                Scalar zero = Scalar.fromInt(0);
+                ColumnVector indices = ColumnVector.sequence(zero, rows);
+                Table input = new Table(ids, indices);
+                ColumnVector order = input.sortOrder(OrderByArg.asc(0), OrderByArg.asc(1));
+                HostColumnVector host = order.copyToHost()) {
+            return positions(host);
+        }
+    }
+
+    private static ColumnVector upload(Block keys)
+    {
+        return ColumnVector.build(DType.INT64, keys.getPositionCount(), builder -> {
+            for (int row = 0; row < keys.getPositionCount(); row++) {
+                if (keys.isNull(row)) {
+                    builder.appendNull();
+                }
+                else {
+                    builder.append(BIGINT.getLong(keys, row));
+                }
+            }
+        });
+    }
+
+    private static ColumnVector compare(ColumnVector input, ComparisonOperator operator, Scalar threshold)
+    {
+        return switch (operator) {
+            case EQUAL -> input.equalTo(threshold);
+            case NOT_EQUAL -> input.notEqualTo(threshold);
+            case LESS_THAN -> input.lessThan(threshold);
+            case LESS_THAN_OR_EQUAL -> input.lessOrEqualTo(threshold);
+            case GREATER_THAN -> input.greaterThan(threshold);
+            case GREATER_THAN_OR_EQUAL -> input.greaterOrEqualTo(threshold);
+            case IDENTICAL -> throw new IllegalArgumentException("Unsupported null-safe comparison");
+        };
+    }
+}

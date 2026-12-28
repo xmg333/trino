@@ -25,6 +25,13 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class TrackingBackend
         implements RapidsBackend
 {
+    static final AtomicLong filters = new AtomicLong();
+    static final AtomicLong filterRows = new AtomicLong();
+    static final AtomicLong aggregateRows = new AtomicLong();
+    static final AtomicLong builds = new AtomicLong();
+    static final AtomicLong releases = new AtomicLong();
+    static final AtomicLong buildRows = new AtomicLong();
+    static final AtomicLong avoidedRows = new AtomicLong();
     static final AtomicLong groups = new AtomicLong();
     static final AtomicLong topPages = new AtomicLong();
     static final AtomicLong probes = new AtomicLong();
@@ -40,6 +47,8 @@ public final class TrackingBackend
     @Override
     public int[] select(Block keys, ComparisonOperator operator, long value)
     {
+        filters.incrementAndGet();
+        filterRows.addAndGet(keys.getPositionCount());
         return delegate.select(keys, operator, value);
     }
 
@@ -48,6 +57,7 @@ public final class TrackingBackend
     {
         Page output = delegate.aggregate(keys, reduction, counted);
         groups.incrementAndGet();
+        aggregateRows.addAndGet(keys.getPositionCount());
         return output;
     }
 
@@ -65,6 +75,38 @@ public final class TrackingBackend
         int[] output = delegate.probe(build, keys);
         probes.incrementAndGet();
         return output;
+    }
+
+    @Override
+    public JoinIndex buildJoin(long[] build)
+    {
+        JoinIndex index = delegate.buildJoin(build);
+        int size = build.length;
+        builds.incrementAndGet();
+        buildRows.addAndGet(size);
+        return new JoinIndex()
+        {
+            private boolean used;
+
+            @Override
+            public int[] probe(long[] keys)
+            {
+                int[] output = index.probe(keys);
+                probes.incrementAndGet();
+                if (used) {
+                    avoidedRows.addAndGet(size);
+                }
+                used = true;
+                return output;
+            }
+
+            @Override
+            public void close()
+            {
+                index.close();
+                releases.incrementAndGet();
+            }
+        };
     }
 
     @Override

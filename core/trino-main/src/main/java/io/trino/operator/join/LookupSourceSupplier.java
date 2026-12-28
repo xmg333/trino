@@ -22,4 +22,6 @@ public interface LookupSourceSupplier
      * @return checksum of this entity for heuristic checking equivalence of two instances
      */
     long checksum();
+
+    default void releaseJoinIndex() {}
 }

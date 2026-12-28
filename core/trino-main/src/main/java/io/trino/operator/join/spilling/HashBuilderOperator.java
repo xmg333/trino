@@ -396,6 +396,7 @@ public class HashBuilderOperator
                 lookupSourceNotNeeded = Optional.empty();
                 index.clear();
                 lookupSourceChecksum = OptionalLong.of(lookupSourceSupplier.checksum());
+                lookupSourceSupplier.releaseJoinIndex();
                 lookupSourceSupplier = null;
                 localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
                 localRevocableMemoryContext.setBytes(0);
@@ -547,7 +548,6 @@ public class HashBuilderOperator
         index.clear();
         localRevocableMemoryContext.setBytes(0);
         localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
-        lookupSourceSupplier = null;
         close();
     }
 
@@ -702,12 +702,16 @@ public class HashBuilderOperator
         }
         // close() can be called in any state, due for example to query failure, and must clean resource up unconditionally
 
+        LookupSourceSupplier supplier = lookupSourceSupplier;
         lookupSourceSupplier = null;
         unspillInProgress = Optional.empty();
         state = State.CLOSED;
         finishMemoryRevoke = finishMemoryRevoke.map(_ -> () -> {});
 
         try (Closer closer = Closer.create()) {
+            if (supplier != null) {
+                closer.register(supplier::releaseJoinIndex);
+            }
             closer.register(index::clear);
             spiller.ifPresent(closer::register);
             closer.register(() -> localUserMemoryContext.setBytes(0));

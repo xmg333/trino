@@ -69,6 +69,7 @@ import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.SyntheticAddress.encodeSyntheticAddress;
 import static io.trino.operator.join.JoinUtils.getSingleBigintJoinChannel;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -654,11 +655,16 @@ public class PagesIndex
             List<Integer> joinChannels)
     {
         long bytes = getEstimatedMemoryRequiredToCreateLookupSource(hashArraySizeSupplier, sortChannel, joinChannels);
-        if (getSingleBigintJoinChannel(joinChannels, types).isPresent() &&
+        boolean integerKey = joinChannels.size() == 1 && types.get(joinChannels.getFirst()).equals(INTEGER);
+        if ((integerKey || getSingleBigintJoinChannel(joinChannels, types).isPresent()) &&
                 positionCount <= IncrementalLoadFactorHashArraySizeSupplier.THRESHOLD_50 &&
                 RapidsBackend.forSession(session).isPresent()) {
             // Reserve room for a chain head and a build key per distinct non-null value.
             bytes += sizeOfIntArray(positionCount) + sizeOfLongArray(positionCount);
+            if (integerKey) {
+                // The specialized hash also stores widened keys alongside the chain heads.
+                bytes += sizeOfLongArray(positionCount);
+            }
         }
         return bytes;
     }

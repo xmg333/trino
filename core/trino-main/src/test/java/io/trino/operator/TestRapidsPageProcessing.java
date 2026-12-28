@@ -18,8 +18,12 @@ import io.trino.spi.Page;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -28,6 +32,33 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestRapidsPageProcessing
 {
+    @Test
+    void testBatchAndFlush()
+            throws Exception
+    {
+        try (var executor = newScheduledThreadPool(2)) {
+            DriverContext driver = createTaskContext(executor, executor, TEST_SESSION)
+                    .addPipelineContext(0, true, true, false)
+                    .addDriverContext();
+            OperatorFactory factory = new RapidsFilterProjectOperator.Factory("test", 0, new PlanNodeId("batch"), page -> page, List.of(BIGINT));
+            try (Operator operator = factory.createOperator(driver)) {
+                operator.addInput(new Page(createLongsBlock(1L, null)));
+                operator.addInput(new Page(createLongsBlock(3L)));
+                assertThat(operator.needsInput()).isTrue();
+                assertThat(operator.getOutput()).isNull();
+                operator.finish();
+                operator.finish();
+                operator.isBlocked().get(10, SECONDS);
+                Page output = operator.getOutput();
+                assertThat(output.getPositionCount()).isEqualTo(3);
+                assertThat(BIGINT.getLong(output.getBlock(0), 0)).isEqualTo(1);
+                assertThat(output.getBlock(0).isNull(1)).isTrue();
+                assertThat(BIGINT.getLong(output.getBlock(0), 2)).isEqualTo(3);
+                assertThat(operator.isFinished()).isTrue();
+            }
+        }
+    }
+
     @Test
     void testBackpressureAndDrain()
             throws Exception

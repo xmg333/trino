@@ -77,7 +77,12 @@ public final class ReferenceBackend
                 Block values = counted.orElseThrow();
                 counts.putIfAbsent(key, null);
                 if (!values.isNull(row)) {
-                    counts.merge(key, BIGINT.getLong(values, row), reduction == Reduction.MIN ? Long::min : Long::max);
+                    counts.merge(key, BIGINT.getLong(values, row), switch (reduction) {
+                        case MIN -> Long::min;
+                        case MAX -> Long::max;
+                        case SUM -> Math::addExact;
+                        case COUNT -> throw new AssertionError();
+                    });
                 }
             }
         }

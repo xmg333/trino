@@ -47,4 +47,6 @@ public interface PagesHash
 
         return (int) (rawHash & mask);
     }
+
+    default void releaseJoinIndex() {}
 }

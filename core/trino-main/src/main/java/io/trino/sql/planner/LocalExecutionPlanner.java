@@ -369,6 +369,7 @@ import static io.trino.operator.window.pattern.PhysicalValuePointer.MATCH_NUMBER
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -2033,7 +2034,7 @@ public class LocalExecutionPlanner
         private Optional<OperatorFactory> rapidsPartialAggregation(AggregationNode node, PhysicalOperation source, LocalExecutionPlanContext context)
         {
             if (node.getStep() != PARTIAL || node.getGroupingSetCount() != 1 || node.getGroupingKeys().size() != 1 ||
-                    !node.getGroupingKeys().getFirst().type().equals(BIGINT) || node.isStreamable() ||
+                    !(node.getGroupingKeys().getFirst().type().equals(BIGINT) || node.getGroupingKeys().getFirst().type().equals(INTEGER)) || node.isStreamable() ||
                     node.getGroupIdSymbol().isPresent() || node.getAggregations().size() != 1) {
                 return Optional.empty();
             }
@@ -2042,7 +2043,7 @@ public class LocalExecutionPlanner
             if (!entry.getKey().type().equals(BIGINT) || aggregation.isDistinct() || aggregation.getFilter().isPresent() ||
                     aggregation.getMask().isPresent() || aggregation.getOrderingScheme().isPresent() ||
                     aggregation.getArguments().size() > 1 ||
-                    !aggregation.getArguments().stream().allMatch(argument -> argument instanceof Reference && argument.type().equals(BIGINT))) {
+                    !aggregation.getArguments().stream().allMatch(argument -> argument instanceof Reference && (argument.type().equals(BIGINT) || argument.type().equals(INTEGER)))) {
                 return Optional.empty();
             }
 
@@ -2057,17 +2058,23 @@ public class LocalExecutionPlanner
             else if (function.equals(builtinFunctionName("max"))) {
                 reduction = Reduction.MAX;
             }
+            else if (function.equals(builtinFunctionName("sum")) && aggregation.getArguments().getFirst().type().equals(BIGINT)) {
+                reduction = Reduction.SUM;
+            }
             else {
                 return Optional.empty();
             }
 
+            Type keyType = node.getGroupingKeys().getFirst().type();
+            Type valueType = aggregation.getArguments().stream().findFirst().map(Expression::type).orElse(BIGINT);
             int key = source.symbolToChannel(node.getGroupingKeys().getFirst());
             Optional<Integer> value = aggregation.getArguments().stream().findFirst().map(Symbol::from).map(source::symbolToChannel);
             return RapidsBackend.forSession(session).map(backend -> new RapidsFilterProjectOperator.Factory(
                     "RapidsPartialAggregationOperator",
                     context.getNextOperatorId(),
                     node.getId(),
-                    page -> backend.aggregate(page.getBlock(key), reduction, value.map(page::getBlock))));
+                    page -> RapidsFilterProjectOperator.aggregate(backend, page.getBlock(key), keyType, reduction, value.map(page::getBlock), valueType),
+                    source.getTypes()));
         }
 
         @Override
@@ -2191,7 +2198,7 @@ public class LocalExecutionPlanner
                     if (sourceNode instanceof TableScanNode scan) {
                         source = visitTableScan(scan, context);
                     }
-                    OperatorFactory factory = new RapidsFilterProjectOperator.Factory("RapidsFilterProjectOperator", context.getNextOperatorId(), planNodeId, processor.get());
+                    OperatorFactory factory = new RapidsFilterProjectOperator.Factory("RapidsFilterProjectOperator", context.getNextOperatorId(), planNodeId, processor.get(), source.getTypes());
                     return new PhysicalOperation(factory, outputMappings, source);
                 }
             }

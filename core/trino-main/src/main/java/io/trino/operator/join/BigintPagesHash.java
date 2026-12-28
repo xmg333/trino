@@ -40,6 +40,7 @@ import static io.trino.operator.SyntheticAddress.decodePosition;
 import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.join.PagesHash.getHashPosition;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -51,6 +52,8 @@ import static java.util.Objects.requireNonNull;
 public final class BigintPagesHash
         implements PagesHash
 {
+    // Integer probes must amortize both widening and a new upload of all distinct build keys.
+    private static final int MIN_INTEGER_PROBE_ROWS = 1024;
     private static final int INSTANCE_SIZE = instanceSize(BigintPagesHash.class);
     private static final DataSize CACHE_SIZE = DataSize.of(128, KILOBYTE);
 
@@ -58,6 +61,7 @@ public final class BigintPagesHash
     private final List<Block> joinChannelBlocks;
     private final PagesHashStrategy pagesHashStrategy;
 
+    private final boolean integerKey;
     private final int mask;
     private final int[] keys;
     private final long[] values;
@@ -65,6 +69,8 @@ public final class BigintPagesHash
     private final Optional<RapidsBackend> backend;
     private final int[] heads;
     private final long[] build;
+    private RapidsBackend.JoinIndex joinIndex;
+    private boolean released;
 
     public BigintPagesHash(
             LongArrayList addresses,
@@ -73,8 +79,10 @@ public final class BigintPagesHash
             HashArraySizeSupplier hashArraySizeSupplier,
             List<Page> pages,
             int joinChannel,
+            boolean integerKey,
             Optional<RapidsBackend> backend)
     {
+        this.integerKey = integerKey;
         this.backend = backend;
         this.addresses = requireNonNull(addresses, "addresses is null");
         this.pagesHashStrategy = requireNonNull(pagesHashStrategy, "pagesHashStrategy is null");
@@ -115,6 +123,11 @@ public final class BigintPagesHash
                 sizeOf(keys) + sizeOf(values) + (backend.isPresent() ? sizeOf(heads) + sizeOf(build) : 0);
     }
 
+    private long readKey(Block block, int position)
+    {
+        return integerKey ? INTEGER.getLong(block, position) : BIGINT.getLong(block, position);
+    }
+
     private void indexPages(LongArrayList addresses, PositionLinks.FactoryBuilder positionLinks, int stepBeginPosition, int stepSize)
     {
         // index pages
@@ -127,7 +140,7 @@ public final class BigintPagesHash
             long address = addresses.getLong(addressIndex);
             int blockIndex = decodeSliceIndex(address);
             int blockPosition = decodePosition(address);
-            long value = BIGINT.getLong(joinChannelBlocks.get(blockIndex), blockPosition);
+            long value = readKey(joinChannelBlocks.get(blockIndex), blockPosition);
 
             int pos = getHashPosition(value, mask);
 
@@ -177,7 +190,7 @@ public final class BigintPagesHash
     @Override
     public int getAddressIndex(int position, Page hashChannelsPage)
     {
-        long value = BIGINT.getLong(hashChannelsPage.getBlock(0), position);
+        long value = readKey(hashChannelsPage.getBlock(0), position);
         int pos = getHashPosition(value, mask);
 
         while (keys[pos] != -1) {
@@ -196,7 +209,8 @@ public final class BigintPagesHash
         checkArgument(hashChannelsPage.getChannelCount() == 1, "Multiple channel page passed to BigintPagesHash");
 
         int positionCount = positions.length;
-        if (backend.isPresent() && positionCount > 0 && !addresses.isEmpty()) {
+        if (backend.isPresent() && positionCount > 0 && build.length > 0 &&
+                (!integerKey || (positionCount >= MIN_INTEGER_PROBE_ROWS && build.length <= 4L * positionCount))) {
             return probe(backend.orElseThrow(), positions, hashChannelsPage.getBlock(0));
         }
 
@@ -233,13 +247,35 @@ public final class BigintPagesHash
         return result;
     }
 
+    @Override
+    public synchronized void releaseJoinIndex()
+    {
+        released = true;
+        if (joinIndex != null) {
+            RapidsBackend.JoinIndex index = joinIndex;
+            joinIndex = null;
+            index.close();
+        }
+    }
+
+    private synchronized int[] probeIndex(RapidsBackend backend, long[] probes)
+    {
+        if (released) {
+            throw new IllegalStateException("Join index already released");
+        }
+        if (joinIndex == null) {
+            joinIndex = backend.buildJoin(build);
+        }
+        return joinIndex.probe(probes);
+    }
+
     private int[] probe(RapidsBackend backend, int[] positions, Block block)
     {
         long[] probes = new long[positions.length];
         for (int index = 0; index < positions.length; index++) {
-            probes[index] = BIGINT.getLong(block, positions[index]);
+            probes[index] = readKey(block, positions[index]);
         }
-        int[] result = backend.probe(build, probes);
+        int[] result = probeIndex(backend, probes);
         for (int index = 0; index < result.length; index++) {
             if (result[index] >= 0) {
                 result[index] = heads[result[index]];
@@ -291,7 +327,7 @@ public final class BigintPagesHash
     private void extractAndHashValues(int[] positions, Page hashChannelsPage, int positionCount, long[] incomingValues, int[] hashPositions)
     {
         for (int i = 0; i < positionCount; i++) {
-            incomingValues[i] = BIGINT.getLong(hashChannelsPage.getBlock(0), positions[i]);
+            incomingValues[i] = readKey(hashChannelsPage.getBlock(0), positions[i]);
             hashPositions[i] = getHashPosition(incomingValues[i], mask);
         }
     }

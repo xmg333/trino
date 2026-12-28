@@ -66,6 +66,11 @@ public class InterpretedHashGenerator
         }
     }
 
+    public List<Type> getHashChannelTypes()
+    {
+        return hashChannelTypes;
+    }
+
     @Override
     public void hash(Page page, int positionOffset, int length, long[] hashes)
     {

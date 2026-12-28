@@ -379,10 +379,14 @@ public class HashBuilderOperator
         }
         // close() can be called in any state, due for example to query failure, and must clean resource up unconditionally
 
+        LookupSourceSupplier supplier = lookupSourceSupplier;
         lookupSourceSupplier = null;
         index = null;
         localUserMemoryContext.setBytes(0);
         state = State.CLOSED;
+        if (supplier != null) {
+            supplier.releaseJoinIndex();
+        }
     }
 
     @VisibleForTesting

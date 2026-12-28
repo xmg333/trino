@@ -38,6 +38,7 @@ import static io.trino.operator.join.JoinHashSupplier.PagesHashType.BIGINT;
 import static io.trino.operator.join.JoinHashSupplier.PagesHashType.DEFAULT;
 import static io.trino.operator.join.JoinUtils.channelsToPages;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.util.Objects.requireNonNull;
 
 public class JoinHashSupplier
@@ -97,11 +98,23 @@ public class JoinHashSupplier
         this.pages = channelsToPages(channels);
         this.pageInstancesRetainedSizeInBytes = getPageInstancesRetainedSizeInBytes(channels);
 
-        this.pagesHash = switch (getPagesHashType(addresses, singleBigintJoinChannel)) {
-            case BIGINT -> new BigintPagesHash(addresses, pagesHashStrategy, positionLinksFactoryBuilder, hashArraySizeSupplier, pages, singleBigintJoinChannel.orElseThrow(), RapidsBackend.forSession(session));
+        boolean integerKey = joinChannels.size() == 1 && hashGenerator.getHashChannelTypes().getFirst().equals(INTEGER);
+        Optional<RapidsBackend> backend = Optional.empty();
+        if ((singleBigintJoinChannel.isPresent() || integerKey) && addresses.size() <= JOIN_POSITIONS_ARRAY_CUTOFF) {
+            backend = RapidsBackend.forSession(session);
+        }
+        OptionalInt channel = integerKey && backend.isPresent() ? OptionalInt.of(joinChannels.getFirst()) : singleBigintJoinChannel;
+        this.pagesHash = switch (getPagesHashType(addresses, channel)) {
+            case BIGINT -> new BigintPagesHash(addresses, pagesHashStrategy, positionLinksFactoryBuilder, hashArraySizeSupplier, pages, channel.orElseThrow(), integerKey, backend);
             case DEFAULT -> new DefaultPagesHash(addresses, pagesHashStrategy, channels, positionCounts, joinChannels, hashGenerator, positionLinksFactoryBuilder, hashArraySizeSupplier);
         };
         this.positionLinks = positionLinksFactoryBuilder.isEmpty() ? Optional.empty() : Optional.of(positionLinksFactoryBuilder.build());
+    }
+
+    @Override
+    public void releaseJoinIndex()
+    {
+        pagesHash.releaseJoinIndex();
     }
 
     @Override

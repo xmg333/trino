@@ -17,6 +17,7 @@ import ai.rapids.cudf.ColumnVector;
 import ai.rapids.cudf.ColumnView;
 import ai.rapids.cudf.Cuda;
 import ai.rapids.cudf.DType;
+import ai.rapids.cudf.DistinctHashJoin;
 import ai.rapids.cudf.GatherMap;
 import ai.rapids.cudf.GroupByAggregation;
 import ai.rapids.cudf.GroupByAggregationOnColumn;
@@ -38,6 +39,7 @@ import java.util.Arrays;
 import java.util.Optional;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.Math.toIntExact;
 
 public final class CudfBackend
         implements RapidsBackend
@@ -88,7 +90,7 @@ public final class CudfBackend
 
     private static int[] positions(HostColumnVector result)
     {
-        int[] output = new int[Math.toIntExact(result.getRowCount())];
+        int[] output = new int[toIntExact(result.getRowCount())];
         for (int index = 0; index < output.length; index++) {
             output[index] = result.getInt(index);
         }
@@ -102,6 +104,7 @@ public final class CudfBackend
             case COUNT -> counted.isEmpty()
                     ? GroupByAggregation.count(NullPolicy.INCLUDE).onColumn(0)
                     : GroupByAggregation.count(NullPolicy.EXCLUDE).onColumn(1);
+            case SUM -> GroupByAggregation.sum().onColumn(1);
             case MIN -> GroupByAggregation.min().onColumn(1);
             case MAX -> GroupByAggregation.max().onColumn(1);
         };
@@ -111,7 +114,7 @@ public final class CudfBackend
                 Table result = input.groupBy(0).aggregate(operation);
                 HostColumnVector groupKeys = result.getColumn(0).copyToHost();
                 HostColumnVector states = result.getColumn(1).copyToHost()) {
-            int size = Math.toIntExact(result.getRowCount());
+            int size = toIntExact(result.getRowCount());
             BlockBuilder groupOutput = BIGINT.createFixedSizeBlockBuilder(size);
             BlockBuilder stateOutput = BIGINT.createFixedSizeBlockBuilder(size);
             for (int row = 0; row < size; row++) {
@@ -155,20 +158,45 @@ public final class CudfBackend
             Arrays.fill(misses, -1);
             return misses;
         }
-        try (ColumnVector left = ColumnVector.fromLongs(probes);
-                ColumnVector right = ColumnVector.fromLongs(build);
-                Table probeTable = new Table(left);
-                Table buildTable = new Table(right);
-                GatherMap matches = probeTable.leftDistinctJoinGatherMap(buildTable, false);
-                ColumnView indices = matches.toColumnView(0, probes.length);
-                HostColumnVector host = indices.copyToHost()) {
-            int[] result = positions(host);
-            for (int row = 0; row < result.length; row++) {
-                if (result[row] < 0 || result[row] >= build.length) {
-                    result[row] = -1;
+        try (JoinIndex index = buildJoin(build)) {
+            return index.probe(probes);
+        }
+    }
+
+    @Override
+    public JoinIndex buildJoin(long[] build)
+    {
+        try (ColumnVector keys = ColumnVector.fromLongs(build);
+                Table table = new Table(keys)) {
+            return new DeviceJoinIndex(new DistinctHashJoin(table, false), build.length);
+        }
+    }
+
+    private record DeviceJoinIndex(DistinctHashJoin index, int buildSize)
+            implements JoinIndex
+    {
+        @Override
+        public int[] probe(long[] probes)
+        {
+            try (ColumnVector left = ColumnVector.fromLongs(probes);
+                    Table probeTable = new Table(left);
+                    GatherMap matches = probeTable.leftDistinctJoinGatherMap(index);
+                    ColumnView indices = matches.toColumnView(0, probes.length);
+                    HostColumnVector host = indices.copyToHost()) {
+                int[] result = positions(host);
+                for (int row = 0; row < result.length; row++) {
+                    if (result[row] < 0 || result[row] >= buildSize) {
+                        result[row] = -1;
+                    }
                 }
+                return result;
             }
-            return result;
+        }
+
+        @Override
+        public void close()
+        {
+            index.close();
         }
     }
 

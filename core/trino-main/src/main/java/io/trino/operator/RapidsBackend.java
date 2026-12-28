@@ -33,7 +33,7 @@ public interface RapidsBackend
 
     enum Reduction
     {
-        COUNT, MIN, MAX
+        COUNT, MIN, MAX, SUM
     }
 
     // One partial BIGINT state per key, including the null group.
@@ -43,6 +43,21 @@ public interface RapidsBackend
 
     // Index into the unique build keys for each probe, or -1 for a miss.
     int[] probe(long[] build, long[] probes);
+
+    // One lazily created index per build partition, owned by the hash builder.
+    default JoinIndex buildJoin(long[] build)
+    {
+        return probes -> probe(build, probes);
+    }
+
+    interface JoinIndex
+            extends AutoCloseable
+    {
+        int[] probe(long[] probes);
+
+        @Override
+        default void close() {}
+    }
 
     // Stable permutation by partition ID. Only the first rows entries are valid.
     int[] partitionOrder(int[] partitions, int rows);

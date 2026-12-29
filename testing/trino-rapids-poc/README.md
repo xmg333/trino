@@ -129,3 +129,5 @@ query limit without changing the pod or JVM limits. FILTER_WAIT sets Hive's
 dynamic filtering timeout. CACHE_BYTES controls the optional device cache.
 These scripts exercise the repository's 103 SQL variants and do not produce
 an official TPC-DS result.
+
+See [SF100 results](benchmark/SF100.md) for the hardware, validation, execution boundaries and measured tradeoffs.

@@ -14,7 +14,7 @@ spec:
   activeDeadlineSeconds: 86400
   containers:
     - name: bench
-      image: nvidia/cuda:12.6.3-devel-ubuntu22.04
+      image: harbor.bbt.sspu.edu.cn/dockerhub/library/python:3.12
       command: ["sleep", "86400"]
       env:
         - name: POD_IP

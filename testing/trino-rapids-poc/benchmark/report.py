@@ -22,8 +22,9 @@ TPCDS = [f'q{i:02}{suffix}' for i in range(1, 100)
 MIB = 1024 ** 2
 COUNTERS = ('filters', 'filterRows', 'partialBatches', 'aggregateRows', 'probeBatches', 'builds',
             'buildRows', 'avoidedRows', 'exchangeBatches', 'topBatches', 'deviceRows',
-            'multiKeyBuilds', 'multiKeyProbes', 'multiKeyBuildRows')
-HITS = ('filters', 'partialBatches', 'probeBatches', 'exchangeBatches', 'topBatches', 'multiKeyProbes')
+            'multiKeyBuilds', 'multiKeyProbes', 'multiKeyBuildRows', 'payloadBuilds', 'payloadBuildRows',
+            'payloadBatches', 'payloadRows', 'payloadOutputBytes', 'payloadReleases')
+HITS = ('filters', 'partialBatches', 'probeBatches', 'exchangeBatches', 'topBatches', 'multiKeyProbes', 'payloadBatches')
 VALIDATION = ('mismatch', 'missing_rows', 'order_differs', 'no_baseline', 'ordered_match')
 RESOURCES = ('active_s', 'cpu_core_s', 'avg_cores', 'rss_peak_mib', 'jvm_coverage', 'gpu_avg_pct',
              'gpu_peak_pct', 'gpu_peak_mib', 'gpu_avg_w', 'gpu_peak_w', 'gpu_j', 'gpu_coverage')
@@ -197,7 +198,9 @@ def trino_metrics(record):
                       ('uploaded', 'pipeline_upload_bytes'), ('downloaded', 'pipeline_download_bytes')]:
         fields[dest] = record.get(key)
     orc = record.get('orc', {})
-    for name in ('splits', 'stripes', 'rows', 'bytes', 'downloaded'):
+    for name in ('splits', 'stripes', 'rows', 'bytes', 'downloaded', 'pruned', 'dynamicUpdates',
+                 'cacheHits', 'cacheMisses', 'cacheHitBytes', 'cacheEvictions', 'cacheBytes', 'cacheLimitBytes',
+                 'splitRetries'):
         fields['orc_' + name] = orc.get(name)
     fields.update({k: v for k, v in orc.items() if k.startswith('fallback.')})
     fields['orc_fallbacks'] = total(v for k, v in orc.items() if k.startswith('fallback.'))
@@ -355,7 +358,8 @@ def summarize(run, attempts, query=None):
         columns.update(k for k in record if k.startswith(('orc_', 'fallback.')) or
                        k.endswith(('_nodes', '_ms', '_bytes')))
     peaks = {'reservation_bytes': 'reservation_peak_bytes', 'rmm_peak_bytes': 'rmm_peak_bytes',
-             'rmm_end_bytes': 'max_rmm_end_bytes'}
+             'rmm_end_bytes': 'max_rmm_end_bytes', 'orc_cacheBytes': 'cache_peak_bytes',
+             'orc_cacheLimitBytes': 'cache_limit_bytes'}
     for key in sorted(columns - {'fallback_nodes', 'accelerated_nodes'} - set(peaks)):
         item[key] = total(r.get(key) for r in good)
     for key, dest in peaks.items():
@@ -450,7 +454,7 @@ def markdown(queries, runs, summary, comparisons, results, baseline):
               '间隔超过 1 秒的缺口跳过。覆盖率取 0 至 1，短查询仅为近似值。并发时只报告整组资源。'
               '缺失或未采集项记为 —。', '', '## GPU 算子、ORC 与传输', '']
     lines += table(['组别', 'GPU 命中 SQL', 'ORC 命中 SQL', 'ORC split', 'ORC 回退', '过滤批', '聚合批',
-                    'Join 探测批', '构建次数', '复用省去的行数', '交换批', 'TopN 批'],
+                    'Join 探测批', '构建次数', '复用省去的行数', '交换批', '排序与 TopN 批'],
                    ([arm] + [fmt(r.get(key)) for key in ('gpu_hit_queries', 'orc_hit_queries', 'orc_splits',
                             'orc_fallbacks', 'filters', 'partialBatches', 'probeBatches', 'builds',
                             'avoidedRows', 'exchangeBatches', 'topBatches')] for arm, r in summary.items()))
@@ -459,6 +463,14 @@ def markdown(queries, runs, summary, comparisons, results, baseline):
                    ([arm] + [fmt(r.get(key), MIB) for key in ('read_bytes', 'scan_file_bytes', 'orc_bytes',
                               'orc_downloaded', 'pipeline_upload_bytes', 'pipeline_download_bytes',
                               'spilled_bytes')] for arm, r in summary.items()))
+    if any(row.get('orc_dynamicUpdates') is not None for row in summary.values()):
+        lines += table(['组别', '动态条件更新', '扫描过滤行', '构建表上传次数', '批量取列行数', '缓存命中',
+                        '缓存未命中', '淘汰次数', '缓存上限 GiB', '查询结束缓存峰值 GiB'],
+                       ([arm] + [fmt(row.get(key)) for key in
+                                 ('orc_dynamicUpdates', 'orc_pruned', 'payloadBuilds', 'payloadRows', 'orc_cacheHits',
+                                  'orc_cacheMisses', 'orc_cacheEvictions')] +
+                        [fmt(row.get(key), 1024 ** 3) for key in ('cache_limit_bytes', 'cache_peak_bytes')]
+                        for arm, row in summary.items()))
     lines += ['Trino 命中来自后端计数器。并发时禁用全局计数，GPU 命中不代表整条查询均在显卡执行。'
               '传输量是已埋点数据列的字节估算，不含全部 PCIe 流量。Spark 命中来自执行计划节点，'
               '选中文件长度与物理读取口径不同。', '']

@@ -32,6 +32,12 @@ final class CudfBatchRetry
 
     private CudfBatchRetry() {}
 
+    static boolean isDeviceOutOfMemory(Throwable failure)
+    {
+        String message = String.valueOf(failure.getMessage()).toLowerCase(Locale.ENGLISH);
+        return message.contains("cudaerrormemoryallocation") || message.contains("out_of_memory") || message.contains("rmm::bad_alloc");
+    }
+
     static Page execute(Page input, List<Type> outputs, UnaryOperator<Page> process)
     {
         return execute(input, outputs, process, 0);
@@ -43,9 +49,7 @@ final class CudfBatchRetry
             return process.apply(input);
         }
         catch (RmmException | OutOfMemoryError failure) {
-            String message = String.valueOf(failure.getMessage()).toLowerCase(Locale.ENGLISH);
-            if (depth >= MAX_DEPTH || input.getPositionCount() < 2 ||
-                    !(message.contains("cudaerrormemoryallocation") || message.contains("out_of_memory") || message.contains("rmm::bad_alloc"))) {
+            if (depth >= MAX_DEPTH || input.getPositionCount() < 2 || !isDeviceOutOfMemory(failure)) {
                 throw failure;
             }
         }

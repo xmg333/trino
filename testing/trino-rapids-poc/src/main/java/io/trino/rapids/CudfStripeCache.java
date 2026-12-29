@@ -16,8 +16,10 @@ package io.trino.rapids;
 import ai.rapids.cudf.CloseableArray;
 import ai.rapids.cudf.ColumnVector;
 import ai.rapids.cudf.Cuda;
+import ai.rapids.cudf.RmmException;
 import ai.rapids.cudf.Table;
 
+import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -25,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 
+import static java.util.Map.entry;
 import static java.util.Objects.requireNonNull;
 
 /// Optional process-local cache for complete, unfiltered ORC stripes on the worker's single GPU.
@@ -35,6 +38,8 @@ public final class CudfStripeCache
 
     // Retaining a caller's copy under the same lock as eviction keeps the underlying columns alive.
     private static final LinkedHashMap<String, Entry> ENTRIES = new LinkedHashMap<>(16, 0.75f, true);
+    private static volatile long targetBytes = LIMIT_BYTES;
+    private static long reclaims;
     private static long retainedBytes;
     private static long hits;
     private static long hitBytes;
@@ -45,9 +50,42 @@ public final class CudfStripeCache
 
     private CudfStripeCache() {}
 
+    // Only repeat a complete, stateless ORC decode. A chunk reader could have
+    // advanced its cursor already and must never retry in place.
+    static Table decode(GpuOrcReader.Decode decode)
+            throws IOException
+    {
+        long target = targetBytes;
+        try {
+            return decode.read();
+        }
+        catch (RmmException | OutOfMemoryError failure) {
+            if (target == 0 || !CudfBatchRetry.isDeviceOutOfMemory(failure) || !reclaim(target)) {
+                throw failure;
+            }
+        }
+        return decode.read();
+    }
+
+    private static synchronized boolean reclaim(long target)
+    {
+        // A concurrent decoder observed the same pressure and already freed space.
+        if (target != targetBytes) {
+            return true;
+        }
+        if (ENTRIES.isEmpty()) {
+            return false;
+        }
+        evictions += ENTRIES.size();
+        clear();
+        reclaims++;
+        targetBytes = target / 2;
+        return true;
+    }
+
     static Optional<String> key(OrcStripePlan.Image image)
     {
-        if (LIMIT_BYTES == 0) {
+        if (targetBytes == 0) {
             return Optional.empty();
         }
         // Hash the exact byte sequence passed to cuDF, including the projected schema and postscript.
@@ -65,7 +103,7 @@ public final class CudfStripeCache
 
     static synchronized Optional<Table> get(String key)
     {
-        if (LIMIT_BYTES == 0) {
+        if (targetBytes == 0) {
             return Optional.empty();
         }
         Entry entry = ENTRIES.get(requireNonNull(key, "key is null"));
@@ -82,15 +120,15 @@ public final class CudfStripeCache
     static synchronized void put(String key, Table table)
     {
         // Concurrent decoders can finish the same stripe. Keep only the first retained reference.
-        if (LIMIT_BYTES == 0 || ENTRIES.get(requireNonNull(key, "key is null")) != null) {
+        if (targetBytes == 0 || ENTRIES.get(requireNonNull(key, "key is null")) != null) {
             return;
         }
         long bytes = table.getDeviceMemorySize();
-        if (bytes <= 0 || bytes > LIMIT_BYTES) {
+        if (bytes <= 0 || bytes > targetBytes) {
             rejected++;
             return;
         }
-        while (retainedBytes > LIMIT_BYTES - bytes) {
+        while (retainedBytes > targetBytes - bytes) {
             Entry oldest = ENTRIES.pollFirstEntry().getValue();
             retainedBytes -= oldest.bytes();
             evictions++;
@@ -134,16 +172,18 @@ public final class CudfStripeCache
 
     public static synchronized Map<String, Long> counters()
     {
-        return Map.of(
-                "cacheLimitBytes", LIMIT_BYTES,
-                "cacheBytes", retainedBytes,
-                "cacheEntries", (long) ENTRIES.size(),
-                "cacheHits", hits,
-                "cacheHitBytes", hitBytes,
-                "cacheMisses", misses,
-                "cachePuts", puts,
-                "cacheEvictions", evictions,
-                "cacheRejected", rejected);
+        return Map.ofEntries(
+                entry("cacheLimitBytes", LIMIT_BYTES),
+                entry("cacheTargetBytes", targetBytes),
+                entry("cacheBytes", retainedBytes),
+                entry("cacheEntries", (long) ENTRIES.size()),
+                entry("cacheHits", hits),
+                entry("cacheHitBytes", hitBytes),
+                entry("cacheMisses", misses),
+                entry("cachePuts", puts),
+                entry("cacheEvictions", evictions),
+                entry("cacheRejected", rejected),
+                entry("cacheReclaims", reclaims));
     }
 
     // Reset measurement counters between queries while preserving the warm entries.
@@ -155,6 +195,7 @@ public final class CudfStripeCache
         puts = 0;
         evictions = 0;
         rejected = 0;
+        reclaims = 0;
     }
 
     private record Entry(Table table, long bytes) {}

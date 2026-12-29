@@ -16,10 +16,12 @@ package io.trino.rapids;
 import ai.rapids.cudf.ColumnVector;
 import ai.rapids.cudf.Table;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
@@ -128,6 +130,7 @@ public final class StripeCacheSmoke
                     }
                 }
                 testConcurrentAccess(a);
+                testDecodeRecovery(a, b, bytes);
             }
             finally {
                 CudfStripeCache.clear();
@@ -135,6 +138,71 @@ public final class StripeCacheSmoke
             if (first.getRefCount() != before || second.getRefCount() != before ||
                     third.getRefCount() != before || large.getRefCount() != before) {
                 throw new AssertionError("Leaked a cache reference or released the caller's reference");
+            }
+        }
+    }
+
+    private static void testDecodeRecovery(Table a, Table b, long bytes)
+            throws IOException
+    {
+        CudfStripeCache.clear();
+        CudfStripeCache.resetCounters();
+        expectDecodeFailure(new OutOfMemoryError("out_of_memory"));
+        expect("cacheReclaims", 0);
+        expect("cacheTargetBytes", 2 * bytes);
+
+        CudfStripeCache.put("a", a);
+        CudfStripeCache.put("b", b);
+        expectDecodeFailure(new OutOfMemoryError("Java heap space"));
+        expect("cacheEntries", 2);
+        expect("cacheReclaims", 0);
+
+        AtomicInteger calls = new AtomicInteger();
+        try (Table borrowed = CudfStripeCache.get("a").orElseThrow();
+                Table decoded = CudfStripeCache.decode(() -> {
+                    if (calls.incrementAndGet() == 1) {
+                        throw new OutOfMemoryError("out_of_memory");
+                    }
+                    expect("cacheBytes", 0);
+                    expect("cacheEntries", 0);
+                    expect("cacheTargetBytes", bytes);
+                    return new Table(b.getColumn(0));
+                });
+                var host = borrowed.getColumn(0).copyToHost()) {
+            if (calls.get() != 2 || decoded.getColumn(0) != b.getColumn(0) || host.getInt(2) != 3) {
+                throw new AssertionError("Expected one successful retry without invalidating the borrowed stripe");
+            }
+        }
+        expect("cacheReclaims", 1);
+        expect("cacheEvictions", 2);
+
+        CudfStripeCache.put("a", a);
+        expect("cacheBytes", bytes);
+        expectDecodeFailure(new OutOfMemoryError("out_of_memory"), new OutOfMemoryError("out_of_memory"));
+        expect("cacheReclaims", 2);
+        expect("cacheEvictions", 3);
+        expect("cacheTargetBytes", bytes / 2);
+        CudfStripeCache.put("a", a);
+        expect("cacheRejected", 1);
+        expect("cacheBytes", 0);
+    }
+
+    private static void expectDecodeFailure(OutOfMemoryError... failures)
+            throws IOException
+    {
+        AtomicInteger calls = new AtomicInteger();
+        try (Table ignored = CudfStripeCache.decode(() -> {
+            int index = calls.getAndIncrement();
+            if (index >= failures.length) {
+                throw new AssertionError("Unexpected extra decode attempt");
+            }
+            throw failures[index];
+        })) {
+            throw new AssertionError("Expected the decode failure to propagate");
+        }
+        catch (OutOfMemoryError failure) {
+            if (calls.get() != failures.length || failure != failures[failures.length - 1]) {
+                throw new AssertionError("Expected the last decode failure after " + failures.length + " attempts", failure);
             }
         }
     }

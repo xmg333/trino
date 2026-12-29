@@ -179,7 +179,7 @@ public final class CudfOrcPageSourceFactory
             if (hit.isPresent()) {
                 return hit.orElseThrow();
             }
-            Table decoded = decode.read();
+            Table decoded = CudfStripeCache.decode(decode);
             try {
                 key.ifPresent(value -> CudfStripeCache.put(value, decoded));
                 return decoded;

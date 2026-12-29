@@ -200,7 +200,7 @@ def trino_metrics(record):
     orc = record.get('orc', {})
     for name in ('splits', 'stripes', 'rows', 'bytes', 'downloaded', 'pruned', 'dynamicUpdates',
                  'cacheHits', 'cacheMisses', 'cacheHitBytes', 'cacheEvictions', 'cacheBytes', 'cacheLimitBytes',
-                 'splitRetries'):
+                 'cacheReclaims', 'cacheTargetBytes', 'splitRetries'):
         fields['orc_' + name] = orc.get(name)
     fields.update({k: v for k, v in orc.items() if k.startswith('fallback.')})
     fields['orc_fallbacks'] = total(v for k, v in orc.items() if k.startswith('fallback.'))
@@ -359,7 +359,7 @@ def summarize(run, attempts, query=None):
                        k.endswith(('_nodes', '_ms', '_bytes')))
     peaks = {'reservation_bytes': 'reservation_peak_bytes', 'rmm_peak_bytes': 'rmm_peak_bytes',
              'rmm_end_bytes': 'max_rmm_end_bytes', 'orc_cacheBytes': 'cache_peak_bytes',
-             'orc_cacheLimitBytes': 'cache_limit_bytes'}
+             'orc_cacheLimitBytes': 'cache_limit_bytes', 'orc_cacheTargetBytes': 'cache_target_peak_bytes'}
     for key in sorted(columns - {'fallback_nodes', 'accelerated_nodes'} - set(peaks)):
         item[key] = total(r.get(key) for r in good)
     for key, dest in peaks.items():

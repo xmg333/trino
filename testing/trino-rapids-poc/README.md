@@ -98,9 +98,14 @@ uses SHA-256. A hit avoids decoding while retaining the filesystem read.
 Only compare cache-enabled results with explicit labeling.
 
 Recognized device allocation failures can split a page-based filter or partial
-aggregate before it emits any rows. Other execution errors fail the query.
-Native device scans and joins have no general out-of-core retry. The CPU
-spill paths retain their original semantics.
+aggregate before it emits any rows. A complete ORC batch decode that runs
+out of device memory can release the worker's cache and retry once before
+emitting rows. Each such reclaim halves the target cache capacity for the
+rest of the JVM. Read `cacheReclaims` and `cacheTargetBytes` alongside the
+configured limit. Outstanding leases retain their columns until released.
+Stateful ORC chunk readers and joins have no general out-of-core retry.
+Other execution errors fail the query. The CPU spill paths retain their
+original semantics.
 
 In EXPLAIN ANALYZE, look for RapidsScanPipeline, RapidsFilterPipeline,
 RapidsAggregationPipeline, RapidsFilterAggregationPipeline and RapidsTopNCandidates.

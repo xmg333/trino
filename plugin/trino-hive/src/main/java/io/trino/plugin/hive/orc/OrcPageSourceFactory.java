@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import io.airlift.slice.Slice;
+import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
@@ -67,6 +68,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.ServiceLoader;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -124,6 +126,7 @@ public class OrcPageSourceFactory
         implements HivePageSourceFactory
 {
     private static final Block ORIGINAL_FILE_TRANSACTION_ID_BLOCK = writeNativeValue(BIGINT, 0L);
+    private static final Optional<RapidsOrcPageSourceFactory> RAPIDS = ServiceLoader.load(RapidsOrcPageSourceFactory.class, OrcPageSourceFactory.class.getClassLoader()).findFirst();
     private static final Pattern DEFAULT_HIVE_COLUMN_NAME_PATTERN = Pattern.compile("_col\\d+");
     private final OrcReaderOptions orcReaderOptions;
     private final TrinoFileSystemFactory fileSystemFactory;
@@ -258,7 +261,18 @@ public class OrcPageSourceFactory
 
         AggregatedMemoryContext memoryUsage = newAggregatedMemoryContext(memoryContext);
         try {
-            Optional<OrcReader> optionalOrcReader = OrcReader.createOrcReader(orcDataSource, options);
+            Optional<RapidsOrcPageSourceFactory> rapids = RapidsOrcPageSourceFactory.select(
+                    RAPIDS,
+                    session,
+                    path,
+                    isFullAcid || acidInfo.isPresent() || transaction.isTransactional(),
+                    effectivePredicate,
+                    columns);
+            // OrcReader may cache a small file and close its input. The GPU reader needs
+            // the same authorized data source for its projected stream reads.
+            Optional<OrcReader> optionalOrcReader = OrcReader.createOrcReader(
+                    orcDataSource,
+                    rapids.isPresent() ? options.withTinyStripeThreshold(DataSize.ofBytes(0)) : options);
             if (optionalOrcReader.isEmpty()) {
                 return new EmptyPageSource();
             }
@@ -403,6 +417,32 @@ public class OrcPageSourceFactory
                 }
             }
 
+            TupleDomainOrcPredicate predicate = predicateBuilder.build();
+            if (rapids.isPresent()) {
+                if (!RapidsOrcPageSourceFactory.directProjection(columns, fileReadColumns, fileReadTypes)) {
+                    rapids.get().fallback(RapidsOrcPageSourceFactory.Fallback.PROJECTION);
+                }
+                else {
+                    Optional<ConnectorPageSource> pageSource = rapids.get().create(
+                            session,
+                            orcDataSource,
+                            start,
+                            length,
+                            fileReadColumns,
+                            fileReadTypes,
+                            columns.stream()
+                                    .map(column -> effectivePredicateDomains.getOrDefault(column, Domain.all(column.getType())))
+                                    .toList(),
+                            RapidsOrcPageSourceFactory.stripeFilter(reader, predicate),
+                            memoryContext);
+                    if (pageSource.isPresent()) {
+                        // The provider accepts exact physical types only. In particular an
+                        // identity DECIMAL coercer must not materialize a device page.
+                        return pageSource.get();
+                    }
+                }
+            }
+
             Optional<Long> originalFileRowId = acidInfo
                     .filter(OrcPageSourceFactory::hasOriginalFiles)
                     // TODO reduce number of file footer accesses. Currently this is quadratic to the number of original files.
@@ -430,7 +470,7 @@ public class OrcPageSourceFactory
                     fileReadTypes,
                     fileReadLayouts,
                     appendRowNumberColumn,
-                    predicateBuilder.build(),
+                    predicate,
                     start,
                     length,
                     legacyFileTimeZone,

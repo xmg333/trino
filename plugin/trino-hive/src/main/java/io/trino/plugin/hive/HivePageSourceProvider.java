@@ -26,6 +26,7 @@ import io.trino.plugin.hive.HiveSplit.BucketValidation;
 import io.trino.plugin.hive.acid.AcidTransaction;
 import io.trino.plugin.hive.coercions.CoercionUtils.CoercionContext;
 import io.trino.plugin.hive.coercions.TypeCoercer;
+import io.trino.plugin.hive.orc.RapidsOrcPageSourceFactory.DynamicPageSource;
 import io.trino.plugin.hive.util.HiveBucketing.BucketingVersion;
 import io.trino.plugin.hive.util.HiveBucketing.HiveBucketFilter;
 import io.trino.spi.TrinoException;
@@ -55,6 +56,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -167,6 +169,11 @@ public class HivePageSourceProvider
                 memoryContext);
 
         if (pageSource.isPresent()) {
+            // Only a direct RAPIDS source can consume the original, uncompacted dynamic domains.
+            // Hive's normal coercion, bucket and projection wrappers keep their existing behavior.
+            if (dynamicFilter != DynamicFilter.EMPTY && pageSource.get() instanceof DynamicPageSource source) {
+                source.setDynamicFilter(projectedDynamicFilter(dynamicFilter, columnMappings));
+            }
             return pageSource.get();
         }
 
@@ -175,6 +182,36 @@ public class HivePageSourceProvider
                 getInputFormatName(hiveSplit.getSchema().serdeProperties()).orElse(null),
                 hiveSplit.getPartitionName(),
                 hiveSplit.getPath()));
+    }
+
+    @VisibleForTesting
+    static Supplier<TupleDomain<Integer>> projectedDynamicFilter(DynamicFilter filter, List<ColumnMapping> mappings)
+    {
+        Map<HiveColumnHandle, Integer> channels = mappings.stream()
+                .filter(mapping -> mapping.getKind() == ColumnMappingKind.REGULAR)
+                .filter(mapping -> mapping.getBaseTypeCoercionFrom().isEmpty())
+                .filter(mapping -> mapping.getHiveColumnHandle().isBaseColumn())
+                .collect(toImmutableMap(ColumnMapping::getHiveColumnHandle, ColumnMapping::getIndex));
+
+        return new Supplier<>()
+        {
+            private boolean complete;
+            private TupleDomain<Integer> predicate = TupleDomain.all();
+
+            @Override
+            public TupleDomain<Integer> get()
+            {
+                if (!complete) {
+                    // Check completion first so a concurrent final update cannot be missed.
+                    complete = filter.isComplete();
+                    predicate = filter.getCurrentPredicate()
+                            .filter((handle, domain) -> handle instanceof HiveColumnHandle column &&
+                                    channels.containsKey(column) && column.getType().equals(domain.getType()))
+                            .transformKeys(channels::get);
+                }
+                return predicate;
+            }
+        };
     }
 
     public static Optional<ConnectorPageSource> createHivePageSource(

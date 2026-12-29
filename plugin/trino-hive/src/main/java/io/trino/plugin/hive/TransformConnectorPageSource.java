@@ -274,6 +274,12 @@ public final class TransformConnectorPageSource
         }
     }
 
+    public interface ProjectableSourcePage
+            extends SourcePage
+    {
+        SourcePage project(int[] channels);
+    }
+
     private record TransformPages(List<Function<SourcePage, Block>> functions)
             implements Function<SourcePage, SourcePage>
     {
@@ -285,6 +291,9 @@ public final class TransformConnectorPageSource
         @Override
         public SourcePage apply(SourcePage page)
         {
+            if (page instanceof ProjectableSourcePage projectable && !functions.isEmpty() && functions.stream().allMatch(InputColumn.class::isInstance)) {
+                return projectable.project(functions.stream().map(InputColumn.class::cast).mapToInt(InputColumn::inputField).toArray());
+            }
             return new TransformSourcePage(page, functions);
         }
     }

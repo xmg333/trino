@@ -104,3 +104,42 @@ Use `all` without the environment overrides for all 103 queries and the full
 repetition schedule. Check remaining Pod lifetime and free storage before
 launching long runs. Set ARMS to a space-separated subset starting with cpu.
 The optional stripe cache is disabled unless CACHE_BYTES is set.
+
+## Full-suite regression comparison
+
+Use separate immutable overlays for the previous engine and the candidate.
+Keep the same standalone Pod, warehouse, JVM heap, task concurrency, 512 MB
+splits and 16 GB per-node query limit. Run arms sequentially in fresh JVMs.
+For each arm, expand the sorted list of all 103 template names and pass
+`0 1 1` for warmup, rounds and concurrency. Set `CACHE_BYTES=0` for CPU and
+direct arms and `CACHE_BYTES=51539607552` for the adaptive cache arms.
+Retain resource samples next to each run directory. The strict planning check
+can exit with a nonzero status. Preserve its errors and verify that all
+103 templates were attempted before generating a report.
+
+Run these checks in the candidate application's directory after compiling
+the overlay. Each smoke test runs in its own JVM on the assigned GPU.
+
+```bash
+cp=".:$RUNTIME/cudf.jar:$RUNTIME/lib/*"
+for class in ExpressionSmoke CudfFinalSmoke HashJoinSmoke ColumnarExchangeSmoke; do
+    "$RUNTIME/jdk/bin/java" -ea --enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector \
+        -Dtrino.rapids.pool-bytes=1073741824 -Dtrino.rapids.pool-limit-bytes=4294967296 \
+        -cp "$cp" "io.trino.rapids.$class" gpu
+done
+```
+
+Use the candidate benchmark tools to compare one complete pass per arm.
+
+```bash
+python3 -B suite.py --cpu runs/cpu --previous runs/previous --previous-cache runs/previous-cache \
+    --direct runs/direct --cache runs/cache --strict runs/strict --output results
+```
+
+The summary requires matching ordered rows, the same SQL sequence and
+at least 98% sampling coverage for each measured arm. Validation includes
+row counts and SHA-256 of the original ordered JSON lines. Device counters
+are collected per query only at concurrency one. The GPU final aggregate
+input count can coexist with CPU fallback rows for the same query. Distinct
+probe rows form a subset of total hash probe rows. Exchange counters separate
+full column movement, local hash computation and the host assignment path.

@@ -229,6 +229,29 @@ public final class Sf100Bench
         }
     }
 
+    private static void readCounters(Map<String, Object> result, boolean reset, String className, String prefix, String... counters)
+            throws ReflectiveOperationException
+    {
+        try {
+            Class<?> source = Class.forName(className);
+            for (String counter : counters) {
+                var field = source.getDeclaredField(counter);
+                if (!field.trySetAccessible()) {
+                    throw new IllegalAccessException(field.toString());
+                }
+                var value = (LongAdder) field.get(null);
+                if (reset) {
+                    value.reset();
+                }
+                String name = prefix.isEmpty() ? counter : prefix + Character.toUpperCase(counter.charAt(0)) + counter.substring(1);
+                result.put(name, value.sum());
+            }
+        }
+        catch (ClassNotFoundException | NoSuchFieldException ignored) {
+            // An earlier benchmark arm might predate this family of counters.
+        }
+    }
+
     // Older jars have no pipeline or ORC counters. Never report a missing measurement as zero.
     private static Map<String, Object> deviceCounters(boolean reset)
             throws ReflectiveOperationException
@@ -256,6 +279,55 @@ public final class Sf100Bench
                 }
                 result.put(name, value.sum());
             }
+            readCounters(
+                    result,
+                    reset,
+                    "io.trino.rapids.CudfPipeline",
+                    "",
+                    "expressionBatches",
+                    "expressionRows",
+                    "deviceExpressionRows",
+                    "conditionalRows");
+            readCounters(
+                    result,
+                    reset,
+                    "io.trino.rapids.CudfFinalAggregation",
+                    "final",
+                    "batches",
+                    "inputRows",
+                    "outputRows",
+                    "merges");
+            readCounters(
+                    result,
+                    reset,
+                    "io.trino.operator.RapidsFinalAggregationOperator",
+                    "final",
+                    "fallbacks",
+                    "fallbackRows");
+            readCounters(
+                    result,
+                    reset,
+                    "io.trino.rapids.CudfHashJoin",
+                    "",
+                    "hashBuilds",
+                    "hashBuildRows",
+                    "hashProbes",
+                    "hashProbeRows",
+                    "hashOutputRows",
+                    "hashReleases",
+                    "distinctBuilds",
+                    "distinctProbeRows");
+            readCounters(
+                    result,
+                    reset,
+                    "io.trino.rapids.CudfColumnarExchange",
+                    "exchange",
+                    "localBatches",
+                    "outputBatches",
+                    "hashRows",
+                    "partitionRows",
+                    "partitionBytes",
+                    "pressureFallbacks");
             Class<?> reader = Class.forName("io.trino.rapids.CudfOrcPageSourceFactory");
             if (reset) {
                 reader.getMethod("resetCounters").invoke(null);

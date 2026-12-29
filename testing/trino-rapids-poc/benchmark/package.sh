@@ -35,11 +35,12 @@ def include(path, name=None):
 # Keep nested classes alongside the patched parent and exclude unrelated host artifacts.
 needed = [
     'SystemSessionProperties', 'operator/OrderByOperator', 'operator/PagesIndex',
-    'operator/TableScanOperator', 'operator/WindowOperator', 'operator/join/DefaultPagesHash',
+    'operator/TableScanOperator', 'operator/WindowOperator', 'operator/exchange/LocalExchange',
+    'operator/exchange/PartitioningExchanger', 'operator/output/PagePartitioner', 'operator/join/DefaultPagesHash',
     'operator/join/JoinHashSupplier', 'sql/planner/LocalExecutionPlanner',
     'server/testing/TestingTrinoServer',
     *('operator/join/nonspilling/' + name for name in
-      ('HashBuilderOperator', 'LookupJoinOperator', 'LookupJoinPageBuilder', 'PageJoiner',
+      ('HashBuilderOperator', 'JoinProbe', 'LookupJoinOperator', 'LookupJoinPageBuilder', 'PageJoiner',
        'PartitionedLookupSourceFactory', 'PartitionedLookupSource')),
 ]
 paths = [sources / 'io/trino' / (name + '.java') for name in needed]
@@ -71,6 +72,7 @@ for group in ('spark', 'distributed'):
         if path.suffix in ('.java', '.sh', '.py', '.yaml', '.md'):
             include(path, group + '/' + path.name)
 include(here / 'report.py')
+include(here / 'suite.py')
 include(here / 'dashboard.py')
 include(here / 'PACKAGING.md')
 queries = sorted(templates.glob('q*.sql'))

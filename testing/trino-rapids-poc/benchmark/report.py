@@ -23,8 +23,14 @@ MIB = 1024 ** 2
 COUNTERS = ('filters', 'filterRows', 'partialBatches', 'aggregateRows', 'probeBatches', 'builds',
             'buildRows', 'avoidedRows', 'exchangeBatches', 'topBatches', 'deviceRows',
             'multiKeyBuilds', 'multiKeyProbes', 'multiKeyBuildRows', 'payloadBuilds', 'payloadBuildRows',
-            'payloadBatches', 'payloadRows', 'payloadOutputBytes', 'payloadReleases')
-HITS = ('filters', 'partialBatches', 'probeBatches', 'exchangeBatches', 'topBatches', 'multiKeyProbes', 'payloadBatches')
+            'payloadBatches', 'payloadRows', 'payloadOutputBytes', 'payloadReleases',
+            'expressionBatches', 'expressionRows', 'deviceExpressionRows', 'conditionalRows',
+            'finalBatches', 'finalInputRows', 'finalOutputRows', 'finalMerges', 'finalFallbacks', 'finalFallbackRows',
+            'hashBuilds', 'hashBuildRows', 'hashProbes', 'hashProbeRows', 'hashOutputRows', 'hashReleases', 'distinctBuilds', 'distinctProbeRows',
+            'exchangeLocalBatches', 'exchangeOutputBatches', 'exchangeHashRows', 'exchangePartitionRows', 'exchangePartitionBytes',
+            'exchangePressureFallbacks')
+HITS = ('filters', 'partialBatches', 'probeBatches', 'exchangeBatches', 'topBatches', 'multiKeyProbes', 'payloadBatches',
+        'expressionBatches', 'finalBatches', 'hashProbes', 'exchangeLocalBatches', 'exchangeOutputBatches')
 VALIDATION = ('mismatch', 'missing_rows', 'order_differs', 'no_baseline', 'ordered_match')
 RESOURCES = ('active_s', 'cpu_core_s', 'avg_cores', 'rss_peak_mib', 'jvm_coverage', 'gpu_avg_pct',
              'gpu_peak_pct', 'gpu_peak_mib', 'gpu_avg_w', 'gpu_peak_w', 'gpu_j', 'gpu_coverage')

@@ -34,7 +34,7 @@ java -Xmx"$heap" -XX:ActiveProcessorCount="$cores" \
     -Dbench.threads="$cores" -Dbench.concurrency="${TASK_CONCURRENCY:-16}" \
     -Dbench.discovery="${DISCOVERY_URI:-}" -Dwarehouse="${WAREHOUSE:-/warehouse}" \
     -Dtrino.rapids.pool-bytes=17179869184 -Dtrino.rapids.pool-limit-bytes=68719476736 \
-    -Dtrino.rapids.pinned-bytes=536870912 \
+    -Dtrino.rapids.pinned-bytes=536870912 -Dtrino.rapids.stripe-cache-bytes="${CACHE_BYTES:-0}" \
     --enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector \
     -cp "$classes:$cp" io.trino.rapids.DistributedBench "$@" >"$out.log" 2>&1 &
 pid=$!

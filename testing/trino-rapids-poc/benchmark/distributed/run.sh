@@ -12,6 +12,12 @@ case "$mode" in cpu|gpu|strict) ;; *) exit 2;; esac
 root=${RUNTIME:-/warehouse/runtime}
 stage=${STAGE:-/tmp/distributed}
 app=${APP:-/tmp/app}
+cache=${CACHE_BYTES:-0}
+[[ $cache =~ ^[0-9]+$ ]] || { echo "Expected CACHE_BYTES in bytes" >&2; exit 2; }
+if [[ $mode == cpu && $cache != 0 ]]; then
+    echo "The CPU comparison requires CACHE_BYTES=0" >&2
+    exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 if [[ $# == 0 ]]; then
     templates="$here/../templates"
@@ -42,6 +48,7 @@ launch_node() {
     local pod=$1 role=$2
     shift 2
     kubectl -n hpc-bench exec "$pod" -- env "DISCOVERY_URI=$discovery" "BENCH_PEERS=$peers" "RUNTIME=$root" "APP=$app" \
+        "CACHE_BYTES=$cache" \
         bash "$stage/node.sh" "$role" "$mode" "$remote/$role" "$@"
 }
 

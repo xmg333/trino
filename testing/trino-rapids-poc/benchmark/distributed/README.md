@@ -49,6 +49,7 @@ kubectl -n hpc-bench wait --for=condition=Ready -f pods.yaml --timeout=15m
 bash prepare.sh /path/to/overlay.tgz
 bash run.sh cpu /tmp/dist-cpu 1 2 1 q03 q07
 bash run.sh gpu /tmp/dist-gpu 1 2 1 q03 q07
+CACHE_BYTES=51539607552 bash run.sh gpu /tmp/dist-cache 1 2 1 q03 q07
 python3 -B ../report.py --cpu /tmp/dist-cpu --gpu /tmp/dist-gpu --rounds 2 \
     --queries q03 q07 --output /tmp/dist-report --strict
 ```
@@ -61,6 +62,11 @@ sequentially on the same Pods. The runner copies logs and results locally
 even when query execution failed. The directory named in `remote.txt`
 remains available inside each Pod until removal. Release resources after
 checking the outputs.
+
+The decoded ORC cache is disabled by default. `CACHE_BYTES` sets a separate
+device budget on each worker. A split may run on a different worker in each
+round. Report per-worker hits and evictions, and compare this arm separately
+against the same CPU reference. Restarting the workers resets both caches.
 
 ```bash
 kubectl delete -f pods.yaml

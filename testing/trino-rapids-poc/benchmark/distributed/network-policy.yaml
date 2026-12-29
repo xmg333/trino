@@ -1,0 +1,19 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trino-sf100-distributed
+  namespace: hpc-bench
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: trino-sf100-distributed
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: trino-sf100-distributed
+      ports:
+        - protocol: TCP
+          port: 8080

@@ -1,44 +1,122 @@
-# SQL to RAPIDS smoke test
+# Experimental RAPIDS execution for Trino
 
-Build from the Trino checkout with JDK 25. This standalone Maven project keeps cuDF out of the default engine build.
+This module provides a cuDF backend for the experimental hooks in this checkout.
+It runs on a worker with a single visible CUDA device. The normal Trino build
+does not package cuDF. Keep the engine and the provider at the same revision.
+
+## Build and check
+
+Use JDK 25 and build the modified Hive plugin as well as the engine.
 
 ```bash
-./mvnw -pl core/trino-main -am install -DskipTests -Dair.check.skip-all=true -Dmaven.javadoc.skip=true
+./mvnw -pl core/trino-main,plugin/trino-hive -am install -DskipTests -Dair.check.skip-all=true -Dmaven.javadoc.skip=true
 ./mvnw -f testing/trino-rapids-poc/pom.xml package dependency:build-classpath -Dmdep.outputFile=target/classpath.txt
 bash testing/trino-rapids-poc/run.sh reference
 bash testing/trino-rapids-poc/run.sh gpu
 ```
 
-The reference run registers a test-only CPU implementation of the selection interface. GPU mode requires a CUDA device and fails on unavailable JNI or a missing RAPIDS operator. The optional `auto` mode exercises the production provider and accepts native Trino fallback on a CPU worker. Each run starts an embedded Trino server, disables TPCH predicate pushdown for reproducibility, and compares ordered results and operator input counts with the session flag off and on.
+The test classpath puts the forwarding provider first. The production service
+descriptor selects CudfBackend. The GPU needs CUDA 12, compatible NVRTC and
+nvJitLink libraries, and a compatible NVIDIA driver. In the embedded test
+runner the engine, Hive connector and provider share a class loader. An isolated
+Hive plugin must be able to discover its optional ORC service independently.
+Missing services leave the standard Hive reader in use.
 
-## Worker setup
-
-Deploy the modified Trino distribution on the cluster. On GPU workers put `target/trino-rapids-poc-1.jar` and `ai.rapids:cudf:26.12.0:cuda12` (the CUDA 12 classifier JAR) on the engine classpath in `lib/`, then restart. The provider uses Java ServiceLoader and CUDA device 0. Use a compatible NVIDIA driver, expose CUDA 12 libnvrtc.so.12 and libnvJitLink.so.12 to the dynamic loader, and allow native access for unnamed modules. The test-only reference provider is excluded from the production JAR.
+## Session settings
 
 ```sql
-SET SESSION rapids_enabled = true;
+SET SESSION rapids_mode = 'AUTO';
 EXPLAIN ANALYZE
-SELECT name, nationkey FROM tpch.tiny.nation WHERE nationkey > 10;
+SELECT cr_reason_sk, cr_ship_mode_sk, sum(cr_return_amount), avg(cr_return_amount), count(*)
+FROM hive.sf100.catalog_returns
+WHERE cr_return_quantity >= 4 AND cr_return_quantity < 100
+GROUP BY 1, 2;
 ```
 
-The session property `rapids_enabled` defaults to false. The earlier `rapids_filter_enabled` property still enables only the filter path. A worker without a provider or a usable CUDA device keeps the standard Trino path. An execution error after GPU work starts fails the query.
+| Setting | Behavior |
+| --- | --- |
+| OFF | Default. An explicit OFF overrides the older boolean flags. |
+| AUTO | Compile supported operators into GPU batches. Preserve Trino execution where the provider declines a plan or split. |
+| STRICT | Reject unhandled operator factories during worker planning. Check the device scan again at execution. A rejection can identify only the first failing stage. |
+| rapids_enabled=true | Enable the previous operator paths when rapids_mode is absent. Benchmarks use a separate engine and provider from revision 7dcd773c73b for the legacy arm. |
 
-| Operation | GPU work | CPU work |
+The old rapids_filter_enabled flag remains available for filter-only experiments.
+The SQL smoke test for legacy paths uses TPCH. PipelineSmoke, HiveOrcSmoke,
+OrcSmoke, DomainFilterSmoke and StripeCacheSmoke cover individual GPU features.
+Run these in separate JVMs with the test classpath, native access enabled and
+the incubator vector module loaded.
+
+## Execution boundaries
+
+| Path | Work on the GPU | Remaining host work |
 | --- | --- | --- |
-| Filter and projection | Compare INTEGER or BIGINT columns to literals using =, <>, <, <=, > or >=, including conjunctions of eligible comparisons | Apply selected row IDs to direct column projections |
-| Partial aggregation | Group one INTEGER or BIGINT key and calculate one COUNT(*), COUNT(INTEGER/BIGINT), MIN(BIGINT), MAX(BIGINT) or SUM(BIGINT) per group per page | Merge partial states across pages and workers |
-| Hash join | Batch probe distinct non-null build keys using cuDF gather maps in the single INTEGER or BIGINT hash specialization | Build chain heads, handle scalar probes, duplicate matches, unmatched rows and residual filters |
-| Local and remote exchange | Generate a stable permutation for partition IDs in local partitioned exchange and eligible columnar output batches | Compute partition IDs, handle special replication paths, materialize, serialize and transfer pages |
-| TopN | Choose candidates on pages larger than N for one BIGINT sort key, with explicit null placement | Merge candidates using Trino TopN |
+| Hive ORC | Decompress eligible ZSTD streams, decode projected stripes, evaluate supported domains and pass device columns to a fused filter or partial aggregate | Authorize files, select splits, inspect metadata, prune stripes and assemble projected streams from the filesystem |
+| Filter | Numeric and date comparisons, supported string predicates, IS NULL, small IN lists and conjunctions of disjunctions | Plan expressions and materialize selected rows for downstream CPU operators |
+| Partial aggregation | Multiple keys and states, including COUNT, supported MIN/MAX, short DECIMAL SUM/AVG and integer AVG | Serialize partial states, merge results, handle unsupported grouping sets, masks and distinct aggregates |
+| Hash join | Reuse one device index per eligible partition. Probe single or multiple integer keys. Gather supported fixed-width payloads for eligible non-spilling joins | Build Trino hash structures, evaluate residual filters, preserve duplicate chains, handle unmatched rows and assemble the output page |
+| Sort, TopN, window | Compute eligible multi-key order permutations and TopN candidates | Apply row addresses, merge partial runs and candidates, evaluate window frames |
+| Exchange | Compute a stable row permutation from partition IDs on supported paths | Compute partition IDs, serialize, transfer and reassemble Trino pages |
 
-INTEGER keys are widened to 64 bits before cuDF processing. Group keys are converted back to INTEGER before Trino merges the partial states. Pages where a BIGINT sum might overflow emit individual partial states for checked addition in Trino. Decimal sums, multiple aggregation states and multi-key groups stay on the standard path. The scan must retain a supported static predicate after pushdown for GPU filtering to apply.
+A fused scan uses the device batch only if the connector returns the same page
+after any required transformations. The lease ends with the synchronous scan
+call, including exceptional exits. Page-based operators coalesce small inputs
+up to 262,144 rows or a 16 MiB builder target. Each driver has at most one batch
+in flight. Four threads serve these asynchronous pipeline operations. Join and
+scan concurrency is separate.
 
-Check query operator summaries for `RapidsFilterProjectOperator`, `RapidsPartialAggregationOperator` and `RapidsTopNOperator`. Join and exchange run inside existing operators. The smoke test uses a test-only forwarding provider to count backend calls and compare SQL results with the flag disabled. The embedded runner exercises local exchange. Distributed transfer needs a multi-worker cluster. Connector pushdown, optimizer simplification and unsupported expressions can leave work on Trino's standard path.
+The GPU reader accepts direct, flat projected columns in the benchmark
+warehouses and honors the original split offsets. It retains standard Hive
+handling for transactional tables, unsupported physical types and coercions.
+For the tested Trino ZSTD writer, the in-memory ORC header advertises a 512 KiB
+upper bound for the original 256 KiB compression blocks. This avoids incorrect
+integer decoding observed with a mix of full and short compressed frames.
+The authorized data streams and stored files stay unchanged. Other ZSTD layouts
+use host decompression in AUTO and fail in STRICT. Large or variable-width
+projections use chunked decoding. Fixed-width projections can combine stripes
+from one split. The reader bounds the projected image and estimated decoded size.
 
-The worker initializes one fixed RMM pool on device 0. The default is 512 MiB. Set the JVM property `-Dtrino.rapids.pool-bytes=1073741824` for a 1 GiB pool. The size must be a positive multiple of 256. The provider declines to replace an existing initialized RMM allocator. CUDA context and host allocations are separate from this pool.
+## Device memory and metrics
 
-For INTEGER joins, Trino probes on the CPU below 1,024 probe rows or when the number of distinct build keys exceeds four times the probe batch size. This heuristic avoids building an index for small probe batches. It does not change BIGINT probe selection.
+| JVM property | Default | Purpose |
+| --- | --- | --- |
+| trino.rapids.pool-bytes | 512 MiB | Initial RMM allocation |
+| trino.rapids.pool-limit-bytes | Initial size | Upper bound for RMM pool growth |
+| trino.rapids.pinned-bytes | 0 | Optional pinned host memory pool |
+| trino.rapids.stripe-cache-bytes | 0 | Optional limit for retaining complete decoded projections |
+| trino.rapids.join-payload-bytes | 512 MiB | Worker payload budget, also capped at one quarter of the RMM limit |
 
-Filter and partial aggregation coalesce small inputs per driver until reaching 65,536 rows or a full 4 MiB page builder. The last input can exceed either target. An empty buffer passes a large input directly to the processor. Finishing flushes the tail. These operators and TopN share an asynchronous thread with at most one pending batch per driver.
+Pass byte counts as integers. Pool sizes must be multiples of 256. The SF100
+runner starts at 16 GiB and permits growth up to 64 GiB on an 80 GiB A800.
+The CUDA context, JVM, pinned host buffers and NFS page cache use separate
+resources. The optional GPU cache checks the entire authorized projected
+image on every lookup, including the schema and postscript. Its content key
+uses SHA-256. A hit avoids decoding while retaining the filesystem read.
+Only compare cache-enabled results with explicit labeling.
 
-Join and exchange calls are synchronous. The first eligible probe of each build partition creates a cuDF DistinctHashJoin on the unique non-null keys. Probes of the same index are serialized and reuse its device buffers. Trino retains the duplicate chains and payload on the host. The builder releases its index on spill or disposal. Rebuilding after a spill creates a new index on demand. The RMM pool must cover concurrently active indexes and scratch space. This PoC returns results to CPU pages at operator boundaries. Benchmark on the target GPU before drawing throughput conclusions.
+Recognized device allocation failures can split a page-based filter or partial
+aggregate before it emits any rows. Other execution errors fail the query.
+Native device scans and joins have no general out-of-core retry. The CPU
+spill paths retain their original semantics.
+
+In EXPLAIN ANALYZE, look for RapidsScanPipeline, RapidsFilterPipeline,
+RapidsAggregationPipeline, RapidsFilterAggregationPipeline and RapidsTopNCandidates.
+A factory name alone does not establish actual GPU execution. Check per-query
+device rows, ORC split and fallback counters, join calls and RMM usage.
+Transfer counters describe instrumented column buffers only. They do not include
+all PCIe traffic. The process CPU and RSS samples include native execution
+that Trino operator CPU time can miss.
+
+## SF100 experiments
+
+* [Materialize and validate the NFS data](benchmark/load/README.md)
+* [Build and stage the benchmark overlay](benchmark/PACKAGING.md)
+* [Compare Spark RAPIDS](benchmark/spark/README.md)
+* [Run a coordinator and two workers](benchmark/distributed/README.md)
+
+Keep CPU, legacy and GPU runs on identical hardware and immutable ORC files.
+Set SPLIT_SIZE consistently across Trino arms. The default is 64MB. Use 512MB
+to combine several stripes per split. QUERY_MEMORY overrides the Trino per-node
+query limit without changing the pod or JVM limits. FILTER_WAIT sets Hive's
+dynamic filtering timeout. CACHE_BYTES controls the optional device cache.
+These scripts exercise the repository's 103 SQL variants and do not produce
+an official TPC-DS result.

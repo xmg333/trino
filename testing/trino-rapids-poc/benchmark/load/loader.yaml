@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: trino-tpcds-sf100
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-client
+  resources:
+    requests:
+      storage: 64Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: trino-load-sf100
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  activeDeadlineSeconds: 14400
+  containers:
+    - name: loader
+      image: eclipse-temurin:25-jdk-noble
+      command: ["sleep", "14400"]
+      resources:
+        requests:
+          cpu: "32"
+          memory: 64Gi
+        limits:
+          cpu: "32"
+          memory: 64Gi
+      volumeMounts:
+        - name: warehouse
+          mountPath: /warehouse
+  volumes:
+    - name: warehouse
+      persistentVolumeClaim:
+        claimName: trino-tpcds-sf100

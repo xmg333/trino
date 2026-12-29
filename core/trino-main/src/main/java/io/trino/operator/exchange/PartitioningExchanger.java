@@ -23,6 +23,7 @@ import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -38,6 +39,8 @@ class PartitioningExchanger
     private final PartitionFunction partitionFunction;
     private final IntArrayList[] partitionAssignments;
     private final Optional<RapidsBackend> backend;
+    private final boolean columnar;
+    private final OptionalInt localHashChannel;
     private int[] partitions = new int[0];
 
     public PartitioningExchanger(
@@ -45,8 +48,12 @@ class PartitioningExchanger
             LocalExchangeMemoryManager memoryManager,
             Function<Page, Page> partitionPagePreparer,
             PartitionFunction partitionFunction,
-            Optional<RapidsBackend> backend)
+            Optional<RapidsBackend> backend,
+            boolean columnar,
+            OptionalInt localHashChannel)
     {
+        this.columnar = columnar;
+        this.localHashChannel = localHashChannel;
         this.backend = backend;
         this.buffers = ImmutableList.copyOf(requireNonNull(partitions, "partitions is null"));
         this.memoryManager = requireNonNull(memoryManager, "memoryManager is null");
@@ -67,8 +74,21 @@ class PartitioningExchanger
         if (partitions.length < partitionPage.getPositionCount()) {
             partitions = new int[partitionPage.getPositionCount()];
         }
+        if (columnar && backend.isPresent()) {
+            var splits = backend.orElseThrow().partitionColumnar(page, buffers.size(), localHashChannel, () -> {
+                partitionFunction.getPartitions(partitionPage, 0, partitionPage.getPositionCount(), partitions);
+                return partitions;
+            }, true);
+            if (splits.isPresent()) {
+                for (RapidsBackend.Partition split : splits.orElseThrow()) {
+                    memoryManager.updateMemoryUsage(split.page().getRetainedSizeInBytes());
+                    buffers.get(split.id()).accept(split.page());
+                }
+                return;
+            }
+        }
         partitionFunction.getPartitions(partitionPage, 0, partitionPage.getPositionCount(), partitions);
-        if (backend.isPresent() && page.getPositionCount() > 0) {
+        if (!columnar && backend.isPresent() && page.getPositionCount() > 0) {
             int[] order = backend.orElseThrow().partitionOrder(partitions, page.getPositionCount());
             int start = 0;
             while (start < order.length) {

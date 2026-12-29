@@ -22,8 +22,10 @@ import io.trino.sql.ir.ComparisonOperator;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.ServiceLoader;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import static io.trino.SystemSessionProperties.isRapidsEnabled;
@@ -34,6 +36,20 @@ public interface RapidsBackend
 
     // A provider must decline an unsupported pipeline before consuming any input.
     default Optional<UnaryOperator<Page>> compile(RapidsPipeline pipeline)
+    {
+        return Optional.empty();
+    }
+
+    default Optional<Supplier<RapidsFinalAggregation.Accumulator>> compileFinal(RapidsFinalAggregation plan)
+    {
+        return Optional.empty();
+    }
+
+    record Partition(int id, Page page) {}
+
+    // A single integral local hash channel follows LocalPartitionGenerator. Otherwise
+    // the provider must invoke assignments exactly once on success, never on decline.
+    default Optional<List<Partition>> partitionColumnar(Page page, int partitionCount, OptionalInt localHashChannel, Supplier<int[]> assignments, boolean local)
     {
         return Optional.empty();
     }

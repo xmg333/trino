@@ -15,17 +15,22 @@ package io.trino.operator.join.nonspilling;
 
 import com.google.common.primitives.Ints;
 import io.trino.operator.InterpretedHashGenerator;
+import io.trino.operator.join.JoinStatisticsCounter;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.NullablePositions;
+import io.trino.operator.join.RapidsHashJoinProvider.Matches;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Verify.verify;
+import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -49,6 +54,15 @@ public class JoinProbe
             this.hashGenerator = requireNonNull(hashGenerator, "hashGenerator is null");
         }
 
+        Optional<JoinProbe> createHashProbe(Page page, RapidsHashJoin hash, boolean left)
+        {
+            if (hasFilter) {
+                return Optional.empty();
+            }
+            return hash.probe(page.getColumns(probeJoinChannels), left)
+                    .map(matches -> new JoinProbe(probeOutputChannels, page, matches));
+        }
+
         public JoinProbe createJoinProbe(Page page, LookupSource lookupSource)
         {
             Page probePage = page.getColumns(probeJoinChannels);
@@ -59,8 +73,20 @@ public class JoinProbe
     private final int[] probeOutputChannels;
     private final Page page;
     private final long[] joinPositionCache;
+    @Nullable
+    private final Matches matches;
+    private int nextMatch;
     private final boolean isRle;
     private int position = -1;
+
+    private JoinProbe(int[] probeOutputChannels, Page page, Matches matches)
+    {
+        this.probeOutputChannels = probeOutputChannels;
+        this.page = page;
+        this.matches = matches;
+        this.joinPositionCache = new long[0];
+        this.isRle = false;
+    }
 
     private JoinProbe(int[] probeOutputChannels, Page page, Page probePage, LookupSource lookupSource, boolean hasFilter, InterpretedHashGenerator hashGenerator)
     {
@@ -69,6 +95,7 @@ public class JoinProbe
 
         // if filter channels are not RLE encoded, then every probe
         // row might be unique and must be matched independently
+        this.matches = null;
         this.isRle = !hasFilter && hasOnlyRleBlocks(probePage);
         joinPositionCache = fillCache(lookupSource, page, probePage, isRle, hashGenerator);
     }
@@ -96,7 +123,49 @@ public class JoinProbe
 
     public long getCurrentJoinPosition()
     {
-        return joinPositionCache[position];
+        if (matches == null) {
+            return joinPositionCache[position];
+        }
+        if (nextMatch < matches.probePositions().length && matches.probePositions()[nextMatch] == position) {
+            return matches.buildPositions()[nextMatch++];
+        }
+        return -1;
+    }
+
+    // A complete one-to-one gather keeps the original probe columns intact. Neither
+    // skipped probes nor duplicate matches may bypass the resumable row builder.
+    Optional<Page> denseOutput(JoinStatisticsCounter counter)
+    {
+        if (matches == null || matches.densePayload().isEmpty() || page.getPositionCount() > MAX_BATCH_SIZE ||
+                page.getPositionCount() != matches.buildPositions().length) {
+            return Optional.empty();
+        }
+        Page payload = matches.densePayload().orElseThrow();
+        if (page.getSizeInBytes() + payload.getSizeInBytes() > DEFAULT_MAX_PAGE_SIZE_IN_BYTES) {
+            return Optional.empty();
+        }
+        Block[] columns = new Block[probeOutputChannels.length + payload.getChannelCount()];
+        for (int i = 0; i < probeOutputChannels.length; i++) {
+            columns[i] = page.getBlock(probeOutputChannels[i]);
+        }
+        for (int i = 0; i < payload.getChannelCount(); i++) {
+            columns[probeOutputChannels.length + i] = payload.getBlock(i);
+        }
+        for (int row = 0; row < page.getPositionCount(); row++) {
+            verify(matches.probePositions()[row] == row, "Expected a one-to-one mapping");
+            counter.recordProbe(matches.buildPositions()[row] == -1 ? 0 : 1);
+        }
+        return Optional.of(new Page(page.getPositionCount(), columns));
+    }
+
+    boolean hasHashMatches()
+    {
+        return matches != null;
+    }
+
+    int matchCount()
+    {
+        return requireNonNull(matches, "matches is null").probePositions().length;
     }
 
     public int getPosition()

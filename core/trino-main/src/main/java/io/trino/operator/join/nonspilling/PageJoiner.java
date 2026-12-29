@@ -34,6 +34,7 @@ import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.concurrent.MoreFutures.getDone;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.operator.WorkProcessor.TransformationState.blocked;
 import static io.trino.operator.WorkProcessor.TransformationState.finished;
 import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
@@ -42,6 +43,8 @@ import static io.trino.operator.WorkProcessor.TransformationState.yielded;
 import static io.trino.operator.join.JoinType.FULL_OUTER;
 import static io.trino.operator.join.JoinType.INNER;
 import static io.trino.operator.join.JoinType.PROBE_OUTER;
+import static io.trino.operator.join.RapidsHashJoinProvider.MAX_MATCH_ROWS;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public class PageJoiner
@@ -59,6 +62,10 @@ public class PageJoiner
     private final PartitionedLookupSourceFactory payloadSource;
     @Nullable
     private LocalMemoryContext payloadMemory;
+    @Nullable
+    private RapidsHashJoin hashJoin;
+    @Nullable
+    private LocalMemoryContext hashMemory;
 
     @Nullable
     private LookupSource lookupSource;
@@ -95,6 +102,12 @@ public class PageJoiner
     public void close()
     {
         pageBuilder.reset();
+        if (hashMemory != null) {
+            hashMemory.close();
+            hashMemory = null;
+            hashJoin = null;
+            probe = null;
+        }
         if (payloadMemory != null) {
             payloadMemory.close();
             payloadMemory = null;
@@ -120,6 +133,12 @@ public class PageJoiner
             lookupSource = requireNonNull(getDone(lookupSourceFuture));
             statisticsCounter.updateLookupSourcePositions(lookupSource.getJoinPositionCount());
             if (payloadSource != null) {
+                if (!outputSingleMatch) {
+                    hashJoin = payloadSource.hashJoin().orElse(null);
+                    if (hashJoin != null) {
+                        hashMemory = operatorContext.aggregateUserMemoryContext().newLocalMemoryContext("RapidsHashJoin");
+                    }
+                }
                 var payload = payloadSource.payload();
                 if (payload.isPresent()) {
                     payloadMemory = operatorContext.aggregateUserMemoryContext().newLocalMemoryContext("JoinPayload");
@@ -130,8 +149,22 @@ public class PageJoiner
             }
         }
         if (probe == null) {
-            probe = joinProbeFactory.createJoinProbe(probePage, lookupSource);
+            if (hashJoin != null && hashMemory.trySetBytes(2 * sizeOfIntArray(MAX_MATCH_ROWS))) {
+                probe = joinProbeFactory.createHashProbe(probePage, hashJoin, probeOnOuterSide).orElse(null);
+                hashMemory.setBytes(probe == null ? 0 : 2 * sizeOfIntArray(probe.matchCount()));
+            }
+            if (probe == null) {
+                probe = joinProbeFactory.createJoinProbe(probePage, lookupSource);
+            }
             statisticsCounter.recordCreateProbe();
+            if (probe.hasHashMatches() && pageBuilder.isEmpty()) {
+                var dense = probe.denseOutput(statisticsCounter);
+                if (dense.isPresent()) {
+                    hashMemory.setBytes(0);
+                    probe = null;
+                    return ofResult(dense.orElseThrow(), true);
+                }
+            }
         }
 
         processProbe(lookupSource);
@@ -146,6 +179,9 @@ public class PageJoiner
             return yielded();
         }
 
+        if (hashMemory != null) {
+            hashMemory.setBytes(0);
+        }
         if (!pageBuilder.isEmpty() || finishing) {
             // flush the current page (possibly empty one) and reset probe
             Page outputPage = buildOutputPage();
@@ -226,19 +262,27 @@ public class PageJoiner
     {
         // while we have a position on lookup side to join against...
         while (joinPosition >= 0) {
-            if (lookupSource.isJoinPositionEligible(joinPosition, probe.getPosition(), probe.getPage())) {
-                currentProbePositionProducedRow = true;
-
-                pageBuilder.appendRow(probe, lookupSource, joinPosition);
+            if (probe.hasHashMatches()) {
+                pageBuilder.appendHashRow(probe, hashJoin, toIntExact(joinPosition));
                 joinSourcePositions++;
-            }
-
-            if (outputSingleMatch && currentProbePositionProducedRow) {
-                joinPosition = -1;
+                currentProbePositionProducedRow = true;
+                joinPosition = probe.getCurrentJoinPosition();
             }
             else {
-                // get next position on lookup side for this probe row
-                joinPosition = lookupSource.getNextJoinPosition(joinPosition, probe.getPosition(), probe.getPage());
+                if (lookupSource.isJoinPositionEligible(joinPosition, probe.getPosition(), probe.getPage())) {
+                    currentProbePositionProducedRow = true;
+
+                    pageBuilder.appendRow(probe, lookupSource, joinPosition);
+                    joinSourcePositions++;
+                }
+
+                if (outputSingleMatch && currentProbePositionProducedRow) {
+                    joinPosition = -1;
+                }
+                else {
+                    // get next position on lookup side for this probe row
+                    joinPosition = lookupSource.getNextJoinPosition(joinPosition, probe.getPosition(), probe.getPage());
+                }
             }
 
             if (yieldSignal.isSet() || pageBuilder.isFull()) {

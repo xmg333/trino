@@ -105,6 +105,14 @@ public class LookupJoinPageBuilder
     /**
      * append the index for the probe and copy the row for the build
      */
+    void appendHashRow(JoinProbe probe, RapidsHashJoin hash, int position)
+    {
+        verify(pending == null);
+        appendProbeIndex(probe);
+        buildPageBuilder.declarePosition();
+        hash.appendTo(position, buildPageBuilder);
+    }
+
     public void appendRow(JoinProbe probe, LookupSource lookupSource, long joinPosition)
     {
         // probe side

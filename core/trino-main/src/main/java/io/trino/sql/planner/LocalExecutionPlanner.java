@@ -82,6 +82,7 @@ import io.trino.operator.PartitionFunction;
 import io.trino.operator.RapidsBackend;
 import io.trino.operator.RapidsBackend.Reduction;
 import io.trino.operator.RapidsFilterProjectOperator;
+import io.trino.operator.RapidsFinalAggregation;
 import io.trino.operator.RapidsPipeline;
 import io.trino.operator.RowNumberOperator;
 import io.trino.operator.ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory;
@@ -682,6 +683,7 @@ public class LocalExecutionPlanner
             var unsupported = context.getDriverFactories().stream()
                     .flatMap(driver -> driver.getOperatorFactories().stream())
                     .filter(factory -> !(factory instanceof RapidsPipeline.Factory))
+                    .filter(factory -> !(factory instanceof RapidsFinalAggregation.Factory))
                     .filter(factory -> !(factory instanceof TableScanOperatorFactory scan && scan.isFused()))
                     .filter(factory -> !(factory instanceof TaskOutputOperator.TaskOutputOperatorFactory))
                     .map(factory -> factory.getClass().getSimpleName())
@@ -2064,6 +2066,26 @@ public class LocalExecutionPlanner
             PhysicalOperation source = node.getSource().accept(this, context);
 
             if (SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF) {
+                if (node.getStep() == FINAL && !isSpillEnabled(session)) {
+                    var aggregation = RapidsFinalAggregation.compile(node, source.getTypes(), source.getLayout());
+                    if (aggregation.isPresent()) {
+                        var plan = aggregation.orElseThrow();
+                        var compiled = RapidsBackend.forSession(session).flatMap(backend -> backend.compileFinal(plan));
+                        if (compiled.isPresent()) {
+                            Optional<OperatorFactory> fallback = Optional.empty();
+                            if (SystemSessionProperties.getRapidsMode(session) == SystemSessionProperties.RapidsMode.AUTO) {
+                                PhysicalOperation standard = node.getGroupingKeys().isEmpty()
+                                        ? planGlobalAggregation(node, source, context)
+                                        : planGroupByAggregation(node, source, false, getAggregationOperatorUnspillMemoryLimit(session), context);
+                                fallback = Optional.of(standard.getOperatorFactories().getLast());
+                            }
+                            return new PhysicalOperation(
+                                    new RapidsFinalAggregation.Factory(context.getNextOperatorId(), node.getId(), plan, compiled.orElseThrow(), fallback),
+                                    makeLayout(node),
+                                    source);
+                        }
+                    }
+                }
                 var factories = source.getOperatorFactories();
                 boolean fuse = factories.getLast() instanceof RapidsPipeline.Factory input && input.pipeline().measures().isEmpty();
                 RapidsPipeline input = fuse ? ((RapidsPipeline.Factory) factories.getLast()).pipeline() : RapidsPipeline.input(source.getTypes());
@@ -2303,20 +2325,21 @@ public class LocalExecutionPlanner
                 projections.add(assignments.get(symbol));
             }
 
-            if ((isRapidsEnabled(session) || isRapidsFilterEnabled(session)) && filterExpression.isPresent() && dynamicFilter == DynamicFilter.EMPTY) {
-                if (SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF) {
-                    var pipeline = RapidsPipeline.filter(PhysicalOperation.toTypes(sourceLayout), filterExpression.orElseThrow(), projections, sourceLayout);
-                    if (pipeline.isPresent()) {
-                        var plan = pipeline.orElseThrow();
-                        var compiled = RapidsBackend.forSession(session).flatMap(backend -> backend.compile(plan));
-                        if (compiled.isPresent()) {
-                            if (sourceNode instanceof TableScanNode scan) {
-                                source = visitTableScan(scan, context);
-                            }
-                            return new PhysicalOperation(new RapidsPipeline.Factory(context.getNextOperatorId(), planNodeId, plan, compiled.orElseThrow()), outputMappings, source);
+            if (SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF && dynamicFilter == DynamicFilter.EMPTY) {
+                var pipeline = RapidsPipeline.project(PhysicalOperation.toTypes(sourceLayout), filterExpression, projections, sourceLayout)
+                        .filter(plan -> filterExpression.isPresent() || !plan.expressions().isEmpty());
+                if (pipeline.isPresent()) {
+                    var plan = pipeline.orElseThrow();
+                    var compiled = RapidsBackend.forSession(session).flatMap(backend -> backend.compile(plan));
+                    if (compiled.isPresent()) {
+                        if (sourceNode instanceof TableScanNode scan) {
+                            source = visitTableScan(scan, context);
                         }
+                        return new PhysicalOperation(new RapidsPipeline.Factory(context.getNextOperatorId(), planNodeId, plan, compiled.orElseThrow()), outputMappings, source);
                     }
                 }
+            }
+            if ((isRapidsEnabled(session) || isRapidsFilterEnabled(session)) && filterExpression.isPresent() && dynamicFilter == DynamicFilter.EMPTY) {
                 var processor = RapidsFilterProjectOperator.processor(filterExpression.get(), projections, sourceLayout);
                 if (processor.isPresent()) {
                     // Preserve the connector's column order and split handling when separating a fused scan.

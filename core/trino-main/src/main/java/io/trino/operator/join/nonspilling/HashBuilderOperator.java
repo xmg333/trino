@@ -24,8 +24,10 @@ import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.RapidsBackend;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.LookupSourceSupplier;
+import io.trino.operator.join.RapidsHashJoinProvider;
 import io.trino.spi.Page;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -39,6 +41,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.trino.SystemSessionProperties.RapidsMode.AUTO;
+import static io.trino.SystemSessionProperties.RapidsMode.OFF;
 import static io.trino.SystemSessionProperties.getRapidsMode;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static java.util.Objects.requireNonNull;
@@ -324,18 +327,19 @@ public class HashBuilderOperator
 
         checkState(index != null, "index is null");
         long outerPositionTrackerSizeInBytes = lookupSourceFactory.getOuterPositionTrackerSizeInBytes(index.getPositionCount());
-        ListenableFuture<Void> reserved = localUserMemoryContext.setBytes(index.getEstimatedMemoryRequiredToCreateLookupSource(
+        long lookupBytes = index.getEstimatedMemoryRequiredToCreateLookupSource(
                 operatorContext.getSession(),
                 hashArraySizeSupplier,
                 sortChannel,
-                hashChannels) + outerPositionTrackerSizeInBytes);
+                hashChannels);
+        ListenableFuture<Void> reserved = localUserMemoryContext.setBytes(lookupBytes + outerPositionTrackerSizeInBytes);
         if (!reserved.isDone() || !operatorContext.isWaitingForMemory().isDone()) {
             // Yield when not enough memory is available to proceed, finish is expected to be called again when some memory is freed
             return;
         }
-        LookupSourceSupplier partition = buildLookupSource();
+        LookupSourceSupplier partition = buildLookupSource(lookupBytes);
         localUserMemoryContext.setBytes(partition.get().getInMemorySizeInBytes() + outerPositionTrackerSizeInBytes);
-        if (getRapidsMode(operatorContext.getSession()) == AUTO) {
+        if (getRapidsMode(operatorContext.getSession()) == AUTO && !(partition instanceof RapidsDeferredLookupSource)) {
             lookupSourceFactory.registerPayload(partitionIndex, index, outputChannels);
         }
         lookupSourceNotNeeded = Optional.of(lookupSourceFactory.lendPartitionLookupSource(partitionIndex, partition));
@@ -355,13 +359,26 @@ public class HashBuilderOperator
         close();
     }
 
-    private LookupSourceSupplier buildLookupSource()
+    private LookupSourceSupplier buildLookupSource(long lookupBytes)
     {
         checkState(index != null, "index is null");
-        LookupSourceSupplier partition = index.createLookupSourceSupplier(operatorContext.getSession(), hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.of(outputChannels), hashArraySizeSupplier);
         checkState(lookupSourceSupplier == null, "lookupSourceSupplier is already set");
-        this.lookupSourceSupplier = partition;
-        return partition;
+        PagesIndex build = index;
+        if (getRapidsMode(operatorContext.getSession()) != OFF && filterFunctionFactory.isEmpty() && sortChannel.isEmpty() && searchFunctionFactories.isEmpty() &&
+                RapidsBackend.availableBackend().orElse(null) instanceof RapidsHashJoinProvider provider &&
+                lookupSourceFactory.registerHashJoin(partitionIndex, build, hashChannels, outputChannels, provider)) {
+            // Keep the original reservation so an oversized probe can still build the CPU hash.
+            lookupSourceSupplier = new RapidsDeferredLookupSource(build.getPositionCount(), lookupBytes, () -> createLookupSource(build));
+        }
+        else {
+            lookupSourceSupplier = createLookupSource(build);
+        }
+        return lookupSourceSupplier;
+    }
+
+    private LookupSourceSupplier createLookupSource(PagesIndex build)
+    {
+        return build.createLookupSourceSupplier(operatorContext.getSession(), hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.of(outputChannels), hashArraySizeSupplier);
     }
 
     @Override

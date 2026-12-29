@@ -21,6 +21,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.slice.XxHash64;
 import io.airlift.units.DataSize;
 import io.trino.Session;
+import io.trino.SystemSessionProperties;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.HashGenerator;
 import io.trino.operator.NullSafeHashCompiler;
@@ -28,6 +29,7 @@ import io.trino.operator.PartitionFunction;
 import io.trino.operator.RapidsBackend;
 import io.trino.operator.output.SkewedPartitionRebalancer;
 import io.trino.spi.Page;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.MergePartitioningHandle;
 import io.trino.sql.planner.PartitionFunctionProvider;
@@ -55,6 +57,9 @@ import static io.trino.SystemSessionProperties.getTaskScaleWritersMaxWriterMemor
 import static io.trino.operator.InterpretedHashGenerator.createChannelsHashGenerator;
 import static io.trino.operator.exchange.LocalExchangeMemoryManager.DEFAULT_REPORT_STEP_BYTES;
 import static io.trino.operator.exchange.LocalExchangeSink.finishedLocalExchangeSink;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.planner.PartitioningHandle.isScaledWriterHashDistribution;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
@@ -202,12 +207,27 @@ public class LocalExchange
                         memoryManager,
                         createPartitionPagePreparer(partitioning, partitionChannels),
                         partitionFunction,
-                        RapidsBackend.forSession(session));
+                        RapidsBackend.forSession(session),
+                        SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF,
+                        localHashChannel(partitionFunction, partitionChannels, partitionChannelTypes));
             };
         }
         else {
             throw new IllegalArgumentException("Unsupported local exchange partitioning " + partitioning);
         }
+    }
+
+    // Connector buckets and composite keys must retain their original partition function.
+    static OptionalInt localHashChannel(PartitionFunction function, List<Integer> channels, List<Type> types)
+    {
+        if (function instanceof LocalPartitionGenerator && channels.size() == 1 && types.size() == 1) {
+            Type type = types.getFirst();
+            if (type.equals(INTEGER) || type.equals(BIGINT) || type.equals(DATE) ||
+                    (type instanceof DecimalType decimal && decimal.isShort())) {
+                return OptionalInt.of(channels.getFirst());
+            }
+        }
+        return OptionalInt.empty();
     }
 
     public int getBufferCount()

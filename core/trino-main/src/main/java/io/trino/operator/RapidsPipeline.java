@@ -16,6 +16,7 @@ package io.trino.operator;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -29,6 +30,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -40,10 +42,16 @@ import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.extractDisjuncts;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
+import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
 
-// Channel numbers always refer to the original input, including after projection.
-public record RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates, List<Integer> projection, List<Integer> grouping, List<Measure> measures)
+// Derived channels follow the original input channels, including after projection.
+public record RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates, List<Integer> projection, List<Integer> grouping, List<Measure> measures, List<RapidsExpression> expressions)
 {
+    public RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates, List<Integer> projection, List<Integer> grouping, List<Measure> measures)
+    {
+        this(inputs, predicates, projection, grouping, measures, List.of());
+    }
+
     public RapidsPipeline
     {
         inputs = List.copyOf(inputs);
@@ -51,17 +59,23 @@ public record RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates
         projection = List.copyOf(projection);
         grouping = List.copyOf(grouping);
         measures = List.copyOf(measures);
+        expressions = List.copyOf(expressions);
+    }
+
+    public Type channelType(int channel)
+    {
+        return channel < inputs.size() ? inputs.get(channel) : expressions.get(channel - inputs.size()).type();
     }
 
     public List<Type> outputTypes()
     {
         if (measures.isEmpty()) {
-            return projection.stream().map(inputs::get).toList();
+            return projection.stream().map(this::channelType).toList();
         }
-        return java.util.stream.Stream.concat(grouping.stream().map(inputs::get), measures.stream().map(Measure::stateType)).toList();
+        return java.util.stream.Stream.concat(grouping.stream().map(this::channelType), measures.stream().map(Measure::stateType)).toList();
     }
 
-    // Each conjunct is a disjunction. A missing literal denotes IS NULL.
+    // Each conjunct is a disjunction. With no literal, IDENTICAL means IS NULL and NOT_EQUAL means IS NOT NULL.
     public record Predicate(int channel, ComparisonOperator operator, @Nullable Object value) {}
 
     public enum Function
@@ -83,15 +97,45 @@ public record RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates
 
     public static Optional<RapidsPipeline> project(List<Type> types, Optional<Expression> filter, List<Expression> outputs, Map<Symbol, Integer> layout)
     {
-        if (!outputs.stream().allMatch(Reference.class::isInstance)) {
+        var predicates = compilePredicates(filter, layout);
+        if (predicates.isEmpty()) {
             return Optional.empty();
         }
+        List<RapidsExpression> expressions = new ArrayList<>();
+        ImmutableList.Builder<Integer> projection = ImmutableList.builder();
+        for (Expression output : outputs) {
+            if (output instanceof Reference reference) {
+                projection.add(layout.get(Symbol.from(reference)));
+                continue;
+            }
+            var compiled = RapidsExpression.compile(output, layout);
+            if (compiled.isEmpty()) {
+                return Optional.empty();
+            }
+            RapidsExpression expression = compiled.orElseThrow();
+            int index = expressions.indexOf(expression);
+            if (index < 0) {
+                index = expressions.size();
+                expressions.add(expression);
+            }
+            projection.add(types.size() + index);
+        }
+        return Optional.of(new RapidsPipeline(types, predicates.orElseThrow(), projection.build(), List.of(), List.of(), expressions));
+    }
+
+    static Optional<List<List<Predicate>>> compilePredicates(Optional<Expression> filter, Map<Symbol, Integer> layout)
+    {
         ImmutableList.Builder<List<Predicate>> predicates = ImmutableList.builder();
         for (Expression conjunct : filter.map(IrUtils::extractConjuncts).orElseGet(List::of)) {
             ImmutableList.Builder<Predicate> alternatives = ImmutableList.builder();
             for (Expression expression : extractDisjuncts(conjunct)) {
                 if (expression instanceof IsNull(Reference reference)) {
                     alternatives.add(new Predicate(layout.get(Symbol.from(reference)), ComparisonOperator.IDENTICAL, null));
+                    continue;
+                }
+                if (expression instanceof Call call && call.function().name().equals(builtinFunctionName(NOT_FUNCTION_NAME)) &&
+                        call.arguments().size() == 1 && call.arguments().getFirst() instanceof IsNull(Reference reference)) {
+                    alternatives.add(new Predicate(layout.get(Symbol.from(reference)), ComparisonOperator.NOT_EQUAL, null));
                     continue;
                 }
                 if (expression instanceof In(Reference reference, var values)) {
@@ -126,7 +170,7 @@ public record RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates
             }
             predicates.add(alternatives.build());
         }
-        return Optional.of(new RapidsPipeline(types, predicates.build(), outputs.stream().map(Symbol::from).map(layout::get).collect(toImmutableList()), List.of(), List.of()));
+        return Optional.of(predicates.build());
     }
 
     public Optional<RapidsPipeline> aggregate(AggregationNode node, Map<Symbol, Integer> layout)
@@ -154,7 +198,7 @@ public record RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates
             Optional<Integer> channel = aggregate.getArguments().stream().findFirst().map(Symbol::from).map(layout::get).map(projection::get);
             outputs.add(new Measure(supported.orElseThrow(), channel, entry.getKey().type()));
         }
-        return Optional.of(new RapidsPipeline(inputs, predicates, projection, keys, outputs.build()));
+        return Optional.of(new RapidsPipeline(inputs, predicates, projection, keys, outputs.build(), expressions));
     }
 
     public record Factory(int id, PlanNodeId nodeId, RapidsPipeline pipeline, UnaryOperator<Page> operation)

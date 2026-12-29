@@ -23,6 +23,7 @@ import io.trino.operator.RapidsBackend;
 import io.trino.operator.join.JoinBridge;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.OuterPositionIterator;
+import io.trino.operator.join.RapidsHashJoinProvider;
 import io.trino.operator.join.TrackingLookupSourceSupplier;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
@@ -71,6 +72,10 @@ public final class PartitionedLookupSourceFactory
     @GuardedBy("this")
     @Nullable
     private RapidsJoinPayload payload;
+
+    @GuardedBy("this")
+    @Nullable
+    private RapidsHashJoin hashJoin;
 
     @GuardedBy("this")
     private final List<SettableFuture<LookupSource>> lookupSourceFutures = new ArrayList<>();
@@ -166,10 +171,26 @@ public final class PartitionedLookupSourceFactory
         return partitionsNoLongerNeeded;
     }
 
+    synchronized boolean registerHashJoin(int partition, PagesIndex index, List<Integer> keys, List<Integer> outputs, RapidsHashJoinProvider provider)
+    {
+        if (outer || destroyed.isDone() || keys.size() != hashChannelTypes.size() || hashChannelTypes.size() > 8 || !RapidsJoinPayload.supports(hashChannelTypes)) {
+            return false;
+        }
+        if (hashJoin == null) {
+            hashJoin = new RapidsHashJoin(hashChannelTypes, keys, outputs, partitions.length, provider);
+        }
+        return hashJoin.register(partition, index, keys, outputs);
+    }
+
+    synchronized Optional<RapidsHashJoin> hashJoin()
+    {
+        return Optional.ofNullable(hashJoin).filter(RapidsHashJoin::ready);
+    }
+
     synchronized void registerPayload(int partition, PagesIndex index, List<Integer> outputChannels)
     {
         // RIGHT and FULL joins mark visited build rows inside LookupSource.appendTo.
-        if (outer || destroyed.isDone() || !RapidsJoinPayload.supports(outputTypes)) {
+        if (outer || destroyed.isDone() || hashJoin != null || !RapidsJoinPayload.supports(outputTypes)) {
             return;
         }
         if (payload == null) {
@@ -238,6 +259,10 @@ public final class PartitionedLookupSourceFactory
     public synchronized void destroy()
     {
         try {
+            if (hashJoin != null) {
+                hashJoin.close();
+                hashJoin = null;
+            }
             if (payload != null) {
                 payload.close();
                 payload = null;

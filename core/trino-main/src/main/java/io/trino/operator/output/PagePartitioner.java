@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
+import io.trino.SystemSessionProperties;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
@@ -167,7 +168,16 @@ public class PagePartitioner
             partitionPageByRow(page);
         }
         else {
-            partitionPageByColumn(page, RapidsBackend.forSession(operatorContext.getSession()));
+            var session = operatorContext.getSession();
+            var backend = RapidsBackend.forSession(session);
+            if (backend.isPresent() && SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF) {
+                if (!partitionColumnar(page, backend.orElseThrow())) {
+                    partitionPageByColumn(page);
+                }
+            }
+            else {
+                partitionPageByColumn(page, backend);
+            }
         }
         outputSizeInBytes += flushPositionsAppenders(false);
         updateMemoryUsage();
@@ -321,6 +331,25 @@ public class PagePartitioner
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
             getOrCreatePageBuilder(partition).appendToOutputPartition(page, position);
         }
+    }
+
+    private boolean partitionColumnar(Page page, RapidsBackend backend)
+    {
+        if (nullChannel != -1 || (replicatesAnyRow && !hasAnyRowBeenReplicated)) {
+            return false;
+        }
+        var splits = backend.partitionColumnar(page, partitionFunction.partitionCount(), OptionalInt.empty(), () -> {
+            int[] assignments = new int[page.getPositionCount()];
+            partitionFunction.getPartitions(getPartitionFunctionArguments(page), 0, assignments.length, assignments);
+            return assignments;
+        }, false);
+        if (splits.isEmpty()) {
+            return false;
+        }
+        for (RapidsBackend.Partition split : splits.orElseThrow()) {
+            getOrCreatePageBuilder(split.id()).appendToOutputPartition(split.page());
+        }
+        return true;
     }
 
     public void partitionPageByColumn(Page page)

@@ -158,4 +158,6 @@ dynamic filtering timeout. CACHE_BYTES controls the optional device cache.
 These scripts exercise the repository's 103 SQL variants and do not produce
 an official TPC-DS result.
 
-See [SF100 results](benchmark/SF100.md) for the hardware, validation, execution boundaries and measured tradeoffs.
+See the [SF100 full-suite comparison](benchmark/SF100-operators.md) for the latest
+operator measurements and [the earlier study](benchmark/SF100.md) for the
+repeated workload and two-worker experiment.

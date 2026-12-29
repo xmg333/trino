@@ -27,6 +27,7 @@ import io.airlift.slice.Slices;
 import io.trino.operator.RapidsPipeline;
 import io.trino.operator.RapidsPipeline.Function;
 import io.trino.operator.RapidsPipeline.Measure;
+import io.trino.operator.RapidsPipeline.Predicate;
 import io.trino.operator.aggregation.state.LongAndDoubleState;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongStateFactory;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongStateSerializer;
@@ -34,6 +35,7 @@ import io.trino.operator.aggregation.state.LongDecimalWithOverflowStateFactory;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowStateSerializer;
 import io.trino.operator.aggregation.state.StateCompiler;
 import io.trino.spi.Page;
+import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
@@ -52,6 +54,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static java.lang.Math.toIntExact;
 
 final class CudfPipeline
@@ -66,6 +69,10 @@ final class CudfPipeline
     static final LongAdder payloadReleases = new LongAdder();
     static final LongAdder uploaded = new LongAdder();
     static final LongAdder downloaded = new LongAdder();
+    static final LongAdder expressionBatches = new LongAdder();
+    static final LongAdder expressionRows = new LongAdder();
+    static final LongAdder deviceExpressionRows = new LongAdder();
+    static final LongAdder conditionalRows = new LongAdder();
     static final LongAdder deviceRows = new LongAdder();
     static final LongAdder deviceFilterBatches = new LongAdder();
     static final LongAdder deviceFilterRows = new LongAdder();
@@ -76,7 +83,9 @@ final class CudfPipeline
 
     private final RapidsPipeline plan;
     private final List<Integer> channels;
-    private final int[] projection;
+    private final List<Integer> rawChannels;
+    private final List<Integer> aggregateChannels;
+    private final int[] rawProjection;
     private final List<Type> outputTypes;
 
     private CudfPipeline(RapidsPipeline plan, List<Integer> channels)
@@ -84,28 +93,38 @@ final class CudfPipeline
         this.plan = plan;
         this.channels = channels;
         this.outputTypes = plan.outputTypes();
-        projection = plan.projection().stream().mapToInt(Integer::intValue).toArray();
+        rawChannels = channels.subList(0, channels.size() - plan.expressions().size());
+        rawProjection = plan.measures().isEmpty()
+                ? plan.projection().stream().filter(channel -> channel < plan.inputs().size()).mapToInt(Integer::intValue).toArray()
+                : new int[0];
+        var aggregateInputs = new LinkedHashSet<>(plan.grouping());
+        plan.measures().forEach(measure -> measure.input().ifPresent(aggregateInputs::add));
+        aggregateChannels = List.copyOf(aggregateInputs);
     }
 
     static Optional<CudfPipeline> compile(RapidsPipeline plan)
     {
         var channels = new LinkedHashSet<Integer>();
-        for (var predicate : plan.predicates().stream().flatMap(List::stream).toList()) {
-            if (predicate.value() != null && plan.inputs().get(predicate.channel()) instanceof CharType &&
-                    predicate.operator() != io.trino.sql.ir.ComparisonOperator.EQUAL &&
-                    predicate.operator() != io.trino.sql.ir.ComparisonOperator.NOT_EQUAL) {
+        if (!CudfExpressions.collectPredicates(plan, plan.predicates(), channels)) {
+            return Optional.empty();
+        }
+        for (var expression : plan.expressions()) {
+            if (!CudfExpressions.collect(plan, expression, channels)) {
                 return Optional.empty();
             }
-            channels.add(predicate.channel());
         }
-        channels.addAll(plan.grouping());
+        plan.grouping().stream().filter(channel -> channel < plan.inputs().size()).forEach(channels::add);
         for (Measure measure : plan.measures()) {
-            measure.input().ifPresent(channels::add);
-            Type type = measure.input().map(plan.inputs()::get).orElse(null);
+            measure.input().filter(channel -> channel < plan.inputs().size()).ifPresent(channels::add);
+            Type type = measure.input().map(plan::channelType).orElse(null);
             boolean supported = switch (measure.function()) {
                 case COUNT -> measure.stateType().equals(BIGINT);
                 case MIN, MAX -> measure.stateType().equals(type) && !(type instanceof VarcharType || type instanceof CharType);
-                case SUM -> type instanceof DecimalType && measure.stateType().equals(VARBINARY);
+                case SUM -> (type instanceof DecimalType && measure.stateType().equals(VARBINARY)) ||
+                        (BIGINT.equals(type) && measure.stateType().equals(BIGINT) && measure.input()
+                                .filter(channel -> channel >= plan.inputs().size())
+                                .map(channel -> plan.expressions().get(channel - plan.inputs().size()).fitsInteger())
+                                .orElse(false));
                 case AVG -> (type instanceof DecimalType && measure.stateType().equals(VARBINARY)) ||
                         ((BIGINT.equals(type) || INTEGER.equals(type)) && measure.stateType().equals(AVERAGE_SERIALIZER.getSerializedType()));
             };
@@ -115,6 +134,9 @@ final class CudfPipeline
         }
         if (channels.stream().map(plan.inputs()::get).anyMatch(type -> !supported(type) && !(type instanceof CharType))) {
             return Optional.empty();
+        }
+        for (int index = 0; index < plan.expressions().size(); index++) {
+            channels.add(plan.inputs().size() + index);
         }
         return Optional.of(new CudfPipeline(plan, List.copyOf(channels)));
     }
@@ -134,20 +156,22 @@ final class CudfPipeline
     private Page process(Page page)
     {
         if (page.getPositionCount() == 0 && plan.measures().isEmpty()) {
-            return page.getColumns(projection);
+            return new PageBuilder(1, outputTypes).build();
         }
         List<ColumnVector> columns = new ArrayList<>();
         try {
-            for (int channel : channels) {
+            for (int channel : rawChannels) {
                 ColumnVector vector = upload(plan.inputs().get(channel), page.getBlock(channel));
                 columns.add(vector);
                 uploaded.add(vector.getDeviceMemorySize());
             }
-            try (ColumnVector mask = mask(columns)) {
-                if (plan.measures().isEmpty()) {
-                    return select(page, mask);
+            try (ColumnVector mask = mask(columns, plan.predicates())) {
+                evaluate(columns, mask, page.getPositionCount(), false);
+                if (!plan.measures().isEmpty()) {
+                    return reduce(columns, mask, page.getPositionCount());
                 }
-                return reduce(columns, mask, page.getPositionCount());
+                Page passthrough = rawProjection.length == 0 && !plan.expressions().isEmpty() ? null : select(page, mask);
+                return project(passthrough, columns, mask);
             }
         }
         finally {
@@ -157,6 +181,9 @@ final class CudfPipeline
 
     Page process(Table table)
     {
+        if (table.getRowCount() == 0 && plan.measures().isEmpty()) {
+            return new PageBuilder(1, outputTypes).build();
+        }
         deviceRows.add(table.getRowCount());
         if (!plan.predicates().isEmpty()) {
             deviceFilterBatches.increment();
@@ -168,7 +195,7 @@ final class CudfPipeline
         }
         List<ColumnVector> columns = new ArrayList<>();
         try {
-            for (int channel : channels) {
+            for (int channel : rawChannels) {
                 ColumnVector vector = table.getColumn(channel);
                 Type type = plan.inputs().get(channel);
                 if (type instanceof DecimalType decimal) {
@@ -197,19 +224,25 @@ final class CudfPipeline
                     columns.add(vector.incRefCount());
                 }
             }
-            try (ColumnVector mask = mask(columns)) {
+            try (ColumnVector mask = mask(columns, plan.predicates())) {
+                evaluate(columns, mask, toIntExact(table.getRowCount()), true);
                 if (!plan.measures().isEmpty()) {
                     return reduce(columns, mask, toIntExact(table.getRowCount()));
                 }
-                if (projection.length == 0) {
-                    try (Table filtered = table.filter(mask)) {
-                        return new Page(toIntExact(filtered.getRowCount()));
+                if (plan.projection().isEmpty()) {
+                    try (Table filtered = mask == null ? null : table.filter(mask)) {
+                        return new Page(toIntExact(filtered == null ? table.getRowCount() : filtered.getRowCount()));
                     }
                 }
-                try (Table projected = new Table(java.util.Arrays.stream(projection).mapToObj(table::getColumn).toArray(ColumnVector[]::new));
-                        Table filtered = projected.filter(mask)) {
-                    return CudfOrcPageSourceFactory.downloadAndCount(filtered, plan.outputTypes());
+                Page passthrough = null;
+                if (rawProjection.length != 0) {
+                    try (Table projected = new Table(java.util.Arrays.stream(rawProjection).mapToObj(table::getColumn).toArray(ColumnVector[]::new));
+                            Table filtered = mask == null ? null : projected.filter(mask)) {
+                        var types = java.util.Arrays.stream(rawProjection).mapToObj(plan::channelType).toList();
+                        passthrough = CudfOrcPageSourceFactory.downloadAndCount(filtered == null ? projected : filtered, types);
+                    }
                 }
+                return project(passthrough, columns, mask);
             }
         }
         finally {
@@ -217,26 +250,99 @@ final class CudfPipeline
         }
     }
 
-    private Page reduce(List<ColumnVector> columns, ColumnVector mask, int rows)
+    private void evaluate(List<ColumnVector> columns, ColumnVector mask, int rows, boolean device)
     {
-        // A constant key also handles count(*) with zero input columns.
-        if (plan.grouping().isEmpty()) {
-            try (Scalar zero = Scalar.fromInt(0)) {
-                columns.add(ColumnVector.fromScalar(zero, rows));
-            }
+        if (plan.expressions().isEmpty()) {
+            return;
         }
-        try (Table input = new Table(columns.toArray(ColumnVector[]::new));
-                Table filtered = mask == null ? null : input.filter(mask)) {
-            return aggregate(filtered == null ? input : filtered);
+        var evaluator = new CudfExpressions(
+                channel -> columns.get(channels.indexOf(channel)),
+                predicates -> mask(columns, predicates),
+                rows,
+                mask);
+        for (var expression : plan.expressions()) {
+            columns.add(evaluator.evaluate(expression));
+        }
+        expressionBatches.increment();
+        expressionRows.add(rows);
+        if (device) {
+            deviceExpressionRows.add(rows);
+        }
+        if (evaluator.hasConditional()) {
+            conditionalRows.add(rows);
         }
     }
 
-    private ColumnVector mask(List<ColumnVector> columns)
+    private Page project(Page passthrough, List<ColumnVector> columns, ColumnVector mask)
     {
-        return combine(plan.predicates(), true, alternatives -> combine(alternatives, false, predicate -> {
+        if (plan.expressions().isEmpty()) {
+            return passthrough;
+        }
+        // Raw Page columns stay on the host. Download each distinct derived column once.
+        try (Table derived = new Table(columns.subList(rawChannels.size(), columns.size()).toArray(ColumnVector[]::new));
+                Table filtered = mask == null ? null : derived.filter(mask)) {
+            Table result = filtered == null ? derived : filtered;
+            Block[] computed = new Block[plan.expressions().size()];
+            for (int index = 0; index < computed.length; index++) {
+                ColumnVector value = result.getColumn(index);
+                // Short decimals use the same unscaled long block as BIGINT.
+                if (plan.expressions().get(index).type().equals(INTEGER)) {
+                    try (ColumnVector integers = value.castTo(DType.INT32)) {
+                        computed[index] = downloadExpression(integers, INTEGER);
+                    }
+                }
+                else {
+                    computed[index] = downloadExpression(value, BIGINT);
+                }
+            }
+            Block[] output = new Block[plan.projection().size()];
+            int next = 0;
+            for (int index = 0; index < output.length; index++) {
+                int channel = plan.projection().get(index);
+                output[index] = channel < plan.inputs().size() ? passthrough.getBlock(next++) : computed[channel - plan.inputs().size()];
+            }
+            return new Page(toIntExact(result.getRowCount()), output);
+        }
+    }
+
+    private static Block downloadExpression(ColumnVector value, Type storage)
+    {
+        downloaded.add(value.getDeviceMemorySize());
+        try (HostColumnVector host = value.copyToHost()) {
+            return CudfOrcPageSourceFactory.block(host, storage);
+        }
+    }
+
+    private Page reduce(List<ColumnVector> columns, ColumnVector mask, int rows)
+    {
+        // Drop predicate-only and arithmetic input columns before filtering and grouping.
+        ColumnVector[] selected = new ColumnVector[aggregateChannels.size() + (plan.grouping().isEmpty() ? 1 : 0)];
+        for (int index = 0; index < aggregateChannels.size(); index++) {
+            selected[index] = columns.get(channels.indexOf(aggregateChannels.get(index)));
+        }
+        // A constant key also handles count(*) with zero input columns.
+        if (plan.grouping().isEmpty()) {
+            try (Scalar zero = Scalar.fromInt(0)) {
+                selected[aggregateChannels.size()] = ColumnVector.fromScalar(zero, rows);
+                columns.add(selected[aggregateChannels.size()]);
+            }
+        }
+        try (Table input = new Table(selected)) {
+            while (!columns.isEmpty()) {
+                columns.removeLast().close();
+            }
+            try (Table filtered = mask == null ? null : input.filter(mask)) {
+                return aggregate(filtered == null ? input : filtered);
+            }
+        }
+    }
+
+    private ColumnVector mask(List<ColumnVector> columns, List<List<Predicate>> predicates)
+    {
+        return combine(predicates, true, alternatives -> combine(alternatives, false, predicate -> {
             ColumnVector column = columns.get(channels.indexOf(predicate.channel()));
             if (predicate.value() == null) {
-                return column.isNull();
+                return predicate.operator() == NOT_EQUAL ? column.isNotNull() : column.isNull();
             }
             try (Scalar value = predicate.value() instanceof Slice slice ? Scalar.fromUTF8String(slice.getBytes()) : Scalar.fromLong((long) predicate.value());
                     ColumnVector comparison = CudfBackend.compare(column, predicate.operator(), value)) {
@@ -281,7 +387,7 @@ final class CudfPipeline
 
     private Page select(Page page, ColumnVector mask)
     {
-        Page output = page.getColumns(projection);
+        Page output = page.getColumns(rawProjection);
         if (mask == null) {
             return output;
         }
@@ -307,19 +413,23 @@ final class CudfPipeline
             for (int index = 0; index < input.getNumberOfColumns(); index++) {
                 columns.add(input.getColumn(index).incRefCount());
             }
-            int[] keys = plan.grouping().isEmpty() ? new int[] {channels.size()} : plan.grouping().stream().mapToInt(channels::indexOf).toArray();
+            int[] keys = plan.grouping().isEmpty() ? new int[] {aggregateChannels.size()} : plan.grouping().stream().mapToInt(aggregateChannels::indexOf).toArray();
             List<GroupByAggregationOnColumn> operations = new ArrayList<>();
             var widened = new java.util.HashMap<Integer, Integer>();
             for (Measure measure : plan.measures()) {
-                int column = measure.input().map(channels::indexOf).orElse(0);
+                int column = measure.input().map(aggregateChannels::indexOf).orElse(0);
                 switch (measure.function()) {
                     case COUNT -> operations.add(GroupByAggregation.count(measure.input().isPresent() ? NullPolicy.EXCLUDE : NullPolicy.INCLUDE).onColumn(column));
                     case MIN -> operations.add(GroupByAggregation.min().onColumn(column));
                     case MAX -> operations.add(GroupByAggregation.max().onColumn(column));
                     case SUM, AVG -> {
+                        if (measure.function() == Function.SUM && measure.stateType().equals(BIGINT)) {
+                            operations.add(GroupByAggregation.sum().onColumn(column));
+                            continue;
+                        }
                         // Widen unscaled DECIMAL64 before summing. A batch of at most Integer.MAX_VALUE
                         // short decimals always fits in DECIMAL128, including negative values.
-                        DType target = plan.inputs().get(measure.input().orElseThrow()) instanceof DecimalType
+                        DType target = plan.channelType(measure.input().orElseThrow()) instanceof DecimalType
                                 ? DType.create(DType.DTypeEnum.DECIMAL128, 0)
                                 : DType.FLOAT64;
                         int wide = widened.computeIfAbsent(column, index -> {
@@ -348,13 +458,13 @@ final class CudfPipeline
     {
         List<Block> blocks = new ArrayList<>();
         for (int key : plan.grouping()) {
-            blocks.add(read(result.getColumn(blocks.size()), plan.inputs().get(key), false));
+            blocks.add(read(result.getColumn(blocks.size()), plan.channelType(key), false));
         }
         for (Measure measure : plan.measures()) {
             ColumnVector column = result.getColumn(index++);
             switch (measure.function()) {
                 case COUNT, MIN, MAX -> blocks.add(read(column, measure.stateType(), measure.function() == Function.COUNT));
-                case SUM -> blocks.add(decimal(column, null));
+                case SUM -> blocks.add(measure.stateType().equals(BIGINT) ? read(column, BIGINT, false) : decimal(column, null));
                 case AVG -> {
                     ColumnVector counts = result.getColumn(index++);
                     blocks.add(measure.stateType().equals(VARBINARY) ? decimal(column, counts) : average(column, counts));

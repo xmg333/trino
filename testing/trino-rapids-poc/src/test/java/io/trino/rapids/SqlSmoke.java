@@ -14,6 +14,7 @@
 package io.trino.rapids;
 
 import io.trino.Session;
+import io.trino.execution.QueryInfo;
 import io.trino.operator.OperatorStats;
 import io.trino.operator.RapidsBackend;
 import io.trino.operator.RapidsFilterProjectOperator;
@@ -24,6 +25,8 @@ import io.trino.testing.StandaloneQueryRunner;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static io.trino.SystemSessionProperties.RAPIDS_ENABLED;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -189,7 +192,9 @@ public final class SqlSmoke
     private static MaterializedResult execute(StandaloneQueryRunner runner, Session session, String sql, boolean expectOperator)
     {
         var query = runner.executeWithPlan(session, sql);
-        var stats = runner.getCoordinator().getQueryManager().getFullQueryInfo(query.queryId()).getQueryStats().getOperatorSummaries();
+        var done = new CompletableFuture<QueryInfo>();
+        runner.getCoordinator().addFinalQueryInfoListener(query.queryId(), done::complete);
+        var stats = done.orTimeout(30, TimeUnit.SECONDS).join().getQueryStats().getOperatorSummaries();
         long inputs = stats.stream()
                 .filter(operator -> operator.getOperatorType().equals(RapidsFilterProjectOperator.class.getSimpleName()))
                 .mapToLong(OperatorStats::getInputPositions)

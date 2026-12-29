@@ -31,7 +31,9 @@ import ai.rapids.cudf.RmmTrackingResourceAdaptor;
 import ai.rapids.cudf.Scalar;
 import ai.rapids.cudf.Table;
 import io.trino.operator.RapidsBackend;
+import io.trino.operator.RapidsFinalAggregation;
 import io.trino.operator.RapidsPipeline;
+import io.trino.operator.join.RapidsHashJoinProvider;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -43,14 +45,16 @@ import io.trino.sql.ir.ComparisonOperator;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.Math.toIntExact;
 
 public final class CudfBackend
-        implements RapidsBackend
+        implements RapidsBackend, RapidsHashJoinProvider
 {
     private static final System.Logger LOG = System.getLogger(CudfBackend.class.getName());
     private static final boolean AVAILABLE = detectDevice();
@@ -103,6 +107,24 @@ public final class CudfBackend
     public Optional<UnaryOperator<Page>> compile(RapidsPipeline pipeline)
     {
         return CudfPipeline.compile(pipeline).map(operation -> operation);
+    }
+
+    @Override
+    public Optional<Supplier<RapidsFinalAggregation.Accumulator>> compileFinal(RapidsFinalAggregation plan)
+    {
+        return Optional.of(() -> new CudfFinalAggregation(plan));
+    }
+
+    @Override
+    public Optional<RapidsHashJoinProvider.Index> buildHashJoin(List<Type> keyTypes, List<List<Block>> keyColumns, int rows)
+    {
+        return CudfHashJoin.create(keyTypes, keyColumns, rows);
+    }
+
+    @Override
+    public Optional<List<Partition>> partitionColumnar(Page page, int partitionCount, OptionalInt localHashChannel, Supplier<int[]> assignments, boolean local)
+    {
+        return CudfColumnarExchange.partition(page, partitionCount, localHashChannel, assignments, local);
     }
 
     @Override

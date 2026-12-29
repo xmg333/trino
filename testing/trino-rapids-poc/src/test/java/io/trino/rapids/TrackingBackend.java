@@ -14,7 +14,9 @@
 package io.trino.rapids;
 
 import io.trino.operator.RapidsBackend;
+import io.trino.operator.RapidsFinalAggregation;
 import io.trino.operator.RapidsPipeline;
+import io.trino.operator.join.RapidsHashJoinProvider;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.SortOrder;
@@ -23,12 +25,14 @@ import io.trino.sql.ir.ComparisonOperator;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 public final class TrackingBackend
-        implements RapidsBackend
+        implements RapidsBackend, RapidsHashJoinProvider
 {
     static final AtomicLong filters = new AtomicLong();
     static final AtomicLong filterRows = new AtomicLong();
@@ -64,6 +68,27 @@ public final class TrackingBackend
             }
             return result;
         });
+    }
+
+    @Override
+    public Optional<Supplier<RapidsFinalAggregation.Accumulator>> compileFinal(RapidsFinalAggregation plan)
+    {
+        return delegate.compileFinal(plan);
+    }
+
+    @Override
+    public Optional<RapidsHashJoinProvider.Index> buildHashJoin(List<Type> keyTypes, List<List<Block>> keyColumns, int rows)
+    {
+        if (delegate instanceof RapidsHashJoinProvider provider) {
+            return provider.buildHashJoin(keyTypes, keyColumns, rows);
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<List<Partition>> partitionColumnar(Page page, int partitionCount, OptionalInt localHashChannel, Supplier<int[]> assignments, boolean local)
+    {
+        return delegate.partitionColumnar(page, partitionCount, localHashChannel, assignments, local);
     }
 
     @Override

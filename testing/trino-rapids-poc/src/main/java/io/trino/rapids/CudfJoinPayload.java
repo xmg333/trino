@@ -15,6 +15,7 @@ package io.trino.rapids;
 
 import ai.rapids.cudf.CloseableArray;
 import ai.rapids.cudf.ColumnVector;
+import ai.rapids.cudf.ColumnView;
 import ai.rapids.cudf.DType;
 import ai.rapids.cudf.HostColumnVector;
 import ai.rapids.cudf.OutOfBoundsPolicy;
@@ -122,22 +123,30 @@ final class CudfJoinPayload
     public synchronized Page gather(int[] positions)
     {
         checkState(!closed && positions.length > 0, "Invalid payload gather");
-        try (ColumnVector indices = ColumnVector.fromInts(positions);
-                Table result = table.gather(indices, OutOfBoundsPolicy.NULLIFY)) {
+        try (ColumnVector indices = ColumnVector.fromInts(positions)) {
             CudfPipeline.uploaded.add(indices.getDeviceMemorySize());
+            return gather(indices);
+        }
+    }
+
+    // The caller holds the owning hash index's read lock for this operation.
+    Page gather(ColumnView indices)
+    {
+        int size = toIntExact(indices.getRowCount());
+        try (Table result = table.gather(indices, OutOfBoundsPolicy.NULLIFY)) {
             CudfPipeline.downloaded.add(result.getDeviceMemorySize());
             Block[] blocks = new Block[result.getNumberOfColumns()];
             for (int channel = 0; channel < blocks.length; channel++) {
                 try (HostColumnVector host = result.getColumn(channel).copyToHost()) {
                     // DATE and short DECIMAL use the same physical blocks as INTEGER and BIGINT.
-                    blocks[channel] = download(host, positions.length);
+                    blocks[channel] = download(host, size);
                 }
             }
-            return new Page(positions.length, blocks);
+            return new Page(size, blocks);
         }
     }
 
-    private static Block download(HostColumnVector host, int rows)
+    static Block download(HostColumnVector host, int rows)
     {
         Optional<long[]> validity = Optional.empty();
         if (host.hasNulls()) {

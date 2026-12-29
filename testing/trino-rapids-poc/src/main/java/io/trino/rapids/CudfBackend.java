@@ -25,18 +25,26 @@ import ai.rapids.cudf.HostColumnVector;
 import ai.rapids.cudf.NullPolicy;
 import ai.rapids.cudf.OrderByArg;
 import ai.rapids.cudf.Rmm;
-import ai.rapids.cudf.RmmAllocationMode;
+import ai.rapids.cudf.RmmCudaMemoryResource;
+import ai.rapids.cudf.RmmPoolMemoryResource;
+import ai.rapids.cudf.RmmTrackingResourceAdaptor;
 import ai.rapids.cudf.Scalar;
 import ai.rapids.cudf.Table;
 import io.trino.operator.RapidsBackend;
+import io.trino.operator.RapidsPipeline;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.ComparisonOperator;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.Math.toIntExact;
@@ -58,7 +66,25 @@ public final class CudfBackend
             if (poolBytes <= 0 || poolBytes % 256 != 0) {
                 throw new IllegalArgumentException("RAPIDS pool size must be a positive multiple of 256 bytes");
             }
-            Rmm.initialize(RmmAllocationMode.POOL, null, poolBytes);
+            long limitBytes = Long.getLong("trino.rapids.pool-limit-bytes", poolBytes);
+            if (limitBytes < poolBytes || limitBytes % 256 != 0) {
+                throw new IllegalArgumentException("GPU memory limit must cover the initial pool and be aligned to 256 bytes");
+            }
+            long pinnedBytes = Long.getLong("trino.rapids.pinned-bytes", 0L);
+            if (pinnedBytes > 0) {
+                Rmm.configureDefaultCudfPinnedPoolSize(pinnedBytes);
+            }
+            var upstream = new RmmCudaMemoryResource();
+            ai.rapids.cudf.RmmDeviceMemoryResource resource = upstream;
+            try {
+                resource = new RmmPoolMemoryResource<>(upstream, poolBytes, limitBytes);
+                resource = new RmmTrackingResourceAdaptor<>(resource, 256);
+                Rmm.setCurrentDeviceResource(resource, null, false);
+            }
+            catch (Throwable failure) {
+                resource.close();
+                throw failure;
+            }
             return true;
         }
         catch (LinkageError | RuntimeException failure) {
@@ -71,6 +97,12 @@ public final class CudfBackend
     public boolean available()
     {
         return AVAILABLE;
+    }
+
+    @Override
+    public Optional<UnaryOperator<Page>> compile(RapidsPipeline pipeline)
+    {
+        return CudfPipeline.compile(pipeline).map(operation -> operation);
     }
 
     @Override
@@ -88,11 +120,11 @@ public final class CudfBackend
         }
     }
 
-    private static int[] positions(HostColumnVector result)
+    static int[] positions(HostColumnVector result)
     {
         int[] output = new int[toIntExact(result.getRowCount())];
-        for (int index = 0; index < output.length; index++) {
-            output[index] = result.getInt(index);
+        if (output.length > 0) {
+            result.getData().getInts(output, 0, 0, output.length);
         }
         return output;
     }
@@ -136,6 +168,39 @@ public final class CudfBackend
     }
 
     @Override
+    public Optional<Function<Page, int[]>> ordering(List<Type> types, List<SortOrder> orders)
+    {
+        if (types.isEmpty() || types.size() != orders.size() || !types.stream().allMatch(CudfPipeline::supported) ||
+                types.stream().anyMatch(type -> type instanceof VarcharType varchar && (varchar.isUnbounded() || varchar.getBoundedLength() > 64))) {
+            return Optional.empty();
+        }
+        OrderByArg[] sort = new OrderByArg[types.size() + 1];
+        for (int key = 0; key < types.size(); key++) {
+            SortOrder order = orders.get(key);
+            boolean nullSmallest = order.isAscending() == order.isNullsFirst();
+            sort[key] = order.isAscending() ? OrderByArg.asc(key, nullSmallest) : OrderByArg.desc(key, nullSmallest);
+        }
+        sort[types.size()] = OrderByArg.asc(types.size());
+        return Optional.of(page -> {
+            try (var keys = ai.rapids.cudf.CloseableArray.wrap(new ColumnVector[sort.length]);
+                    Scalar zero = Scalar.fromInt(0)) {
+                for (int key = 0; key < types.size(); key++) {
+                    ColumnVector vector = CudfPipeline.upload(types.get(key), page.getBlock(key));
+                    keys.set(key, vector);
+                    CudfPipeline.uploaded.add(vector.getDeviceMemorySize());
+                }
+                keys.set(types.size(), ColumnVector.sequence(zero, page.getPositionCount()));
+                try (Table table = new Table(keys.getArray());
+                        ColumnVector sorted = table.sortOrder(sort);
+                        HostColumnVector host = sorted.copyToHost()) {
+                    CudfPipeline.downloaded.add(sorted.getDeviceMemorySize());
+                    return positions(host);
+                }
+            }
+        });
+    }
+
+    @Override
     public int[] topN(Block keys, SortOrder order, int limit)
     {
         boolean nullSmallest = order.isAscending() == order.isNullsFirst();
@@ -170,6 +235,18 @@ public final class CudfBackend
                 Table table = new Table(keys)) {
             return new DeviceJoinIndex(new DistinctHashJoin(table, false), build.length);
         }
+    }
+
+    @Override
+    public Optional<MultiKeyJoinIndex> buildMultiKeyJoin(long[][] buildColumns)
+    {
+        return Optional.of(new CudfMultiKeyJoinIndex(buildColumns));
+    }
+
+    @Override
+    public Optional<JoinPayload> buildJoinPayload(List<Type> types, List<List<Block>> columns, int rows)
+    {
+        return CudfJoinPayload.create(types, columns, rows);
     }
 
     private record DeviceJoinIndex(DistinctHashJoin index, int buildSize)
@@ -227,7 +304,7 @@ public final class CudfBackend
         });
     }
 
-    private static ColumnVector compare(ColumnVector input, ComparisonOperator operator, Scalar threshold)
+    static ColumnVector compare(ColumnVector input, ComparisonOperator operator, Scalar threshold)
     {
         return switch (operator) {
             case EQUAL -> input.equalTo(threshold);

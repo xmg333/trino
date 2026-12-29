@@ -14,13 +14,18 @@
 package io.trino.rapids;
 
 import io.trino.operator.RapidsBackend;
+import io.trino.operator.RapidsPipeline;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.ComparisonOperator;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 public final class TrackingBackend
         implements RapidsBackend
@@ -45,6 +50,23 @@ public final class TrackingBackend
     }
 
     @Override
+    public Optional<UnaryOperator<Page>> compile(RapidsPipeline pipeline)
+    {
+        return delegate.compile(pipeline).map(operation -> page -> {
+            Page result = operation.apply(page);
+            if (!pipeline.predicates().isEmpty()) {
+                filters.incrementAndGet();
+                filterRows.addAndGet(page.getPositionCount());
+            }
+            if (!pipeline.measures().isEmpty()) {
+                groups.incrementAndGet();
+                aggregateRows.addAndGet(page.getPositionCount());
+            }
+            return result;
+        });
+    }
+
+    @Override
     public int[] select(Block keys, ComparisonOperator operator, long value)
     {
         filters.incrementAndGet();
@@ -59,6 +81,16 @@ public final class TrackingBackend
         groups.incrementAndGet();
         aggregateRows.addAndGet(keys.getPositionCount());
         return output;
+    }
+
+    @Override
+    public Optional<Function<Page, int[]>> ordering(List<Type> types, List<SortOrder> orders)
+    {
+        return delegate.ordering(types, orders).map(sort -> page -> {
+            int[] result = sort.apply(page);
+            topPages.incrementAndGet();
+            return result;
+        });
     }
 
     @Override
@@ -107,6 +139,67 @@ public final class TrackingBackend
                 releases.incrementAndGet();
             }
         };
+    }
+
+    @Override
+    public Optional<MultiKeyJoinIndex> buildMultiKeyJoin(long[][] columns)
+    {
+        return delegate.buildMultiKeyJoin(columns).map(index -> {
+            int size = columns[0].length;
+            builds.incrementAndGet();
+            buildRows.addAndGet(size);
+            return new MultiKeyJoinIndex()
+            {
+                private boolean used;
+
+                @Override
+                public int[] probe(long[][] keys)
+                {
+                    int[] output = index.probe(keys);
+                    probes.incrementAndGet();
+                    if (used) {
+                        avoidedRows.addAndGet(size);
+                    }
+                    used = true;
+                    return output;
+                }
+
+                @Override
+                public void close()
+                {
+                    index.close();
+                    releases.incrementAndGet();
+                }
+            };
+        });
+    }
+
+    @Override
+    public Optional<JoinPayload> buildJoinPayload(List<Type> types, List<List<Block>> columns, int rows)
+    {
+        return delegate.buildJoinPayload(types, columns, rows).map(payload -> {
+            CudfPipeline.payloadBuilds.increment();
+            CudfPipeline.payloadBuildRows.add(rows);
+            return new JoinPayload()
+            {
+                @Override
+                public Page gather(int[] positions)
+                {
+                    Page result = payload.gather(positions);
+                    CudfPipeline.payloadBatches.increment();
+                    CudfPipeline.payloadRows.add(result.getPositionCount());
+                    CudfPipeline.payloadOutputBytes.add(result.getSizeInBytes());
+                    return result;
+                }
+
+                @Override
+                public void close()
+                {
+                    payload.close();
+                    CudfPipeline.payloadReleases.increment();
+                }
+            };
+        });
     }
 
     @Override

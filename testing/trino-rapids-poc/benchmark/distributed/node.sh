@@ -30,7 +30,7 @@ mkdir -p "$classes/META-INF/services"
 echo io.trino.rapids.CudfBackend > "$classes/META-INF/services/io.trino.operator.RapidsBackend"
 cd "$app"
 java -Xmx"$heap" -XX:ActiveProcessorCount="$cores" \
-    -Dbench.address="${POD_IP:?}" -Dbench.node="${POD_NAME:?}" -Dbench.port="${PORT:-8080}" \
+    -Dbench.address="${POD_IP:?}" -Dbench.peers="${BENCH_PEERS:-$POD_IP}" -Dbench.node="${POD_NAME:?}" -Dbench.port="${PORT:-8080}" \
     -Dbench.threads="$cores" -Dbench.concurrency="${TASK_CONCURRENCY:-16}" \
     -Dbench.discovery="${DISCOVERY_URI:-}" -Dwarehouse="${WAREHOUSE:-/warehouse}" \
     -Dtrino.rapids.pool-bytes=17179869184 -Dtrino.rapids.pool-limit-bytes=68719476736 \

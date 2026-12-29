@@ -30,12 +30,18 @@ echo "$remote" > "$out/remote.txt"
 coord=trino-sf100-coordinator
 nodes=(trino-sf100-worker-1 trino-sf100-worker-2)
 discovery="http://$(kubectl -n hpc-bench get pod "$coord" -o jsonpath='{.status.podIP}'):8080"
+peers=
+for node in "$coord" "${nodes[@]}"; do
+    ip=$(kubectl -n hpc-bench get pod "$node" -o jsonpath='{.status.podIP}')
+    test -n "$ip"
+    peers="${peers:+$peers,}$ip"
+done
 workers=()
 
 launch_node() {
     local pod=$1 role=$2
     shift 2
-    kubectl -n hpc-bench exec "$pod" -- env "DISCOVERY_URI=$discovery" "RUNTIME=$root" "APP=$app" \
+    kubectl -n hpc-bench exec "$pod" -- env "DISCOVERY_URI=$discovery" "BENCH_PEERS=$peers" "RUNTIME=$root" "APP=$app" \
         bash "$stage/node.sh" "$role" "$mode" "$remote/$role" "$@"
 }
 

@@ -31,6 +31,9 @@ so a misplaced task fails the run. A single small query may only need one worker
   benchmark namespace. These JVMs use Trino testing access control and its
   built-in shared secret. Use an isolated test namespace with enforced
   ingress restrictions. No public Service is created.
+  The launcher also passes the three current Pod addresses to a server-side
+  servlet filter. Requests from other addresses receive HTTP 403. This is
+  important when namespace policies include an additive ingress allow rule.
 
 ## Cluster run
 

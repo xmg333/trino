@@ -27,6 +27,8 @@ import io.trino.operator.RapidsBackend;
 import io.trino.plugin.hive.HivePlugin;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.testing.StandaloneQueryRunner;
+import jakarta.servlet.Filter;
+import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -38,12 +40,14 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.nio.file.StandardOpenOption.APPEND;
 import static java.nio.file.StandardOpenOption.CREATE;
@@ -83,24 +87,36 @@ public final class DistributedBench
 
     private static TestingTrinoServer.Builder configure(TestingTrinoServer.Builder builder)
     {
+        Set<String> peers = Set.copyOf(Arrays.asList(System.getProperty("bench.peers", ADDRESS).split(",")));
+        checkState(peers.contains(ADDRESS), "This node is missing from the benchmark addresses");
+        Filter ingress = (request, response, chain) -> {
+            if (!peers.contains(request.getRemoteAddr())) {
+                ((HttpServletResponse) response).sendError(HttpServletResponse.SC_FORBIDDEN);
+                return;
+            }
+            chain.doFilter(request, response);
+        };
         return builder.setEnvironment("sf100")
                 .addProperty("http-server.http.port", PORT)
                 .addProperty("task.max-worker-threads", System.getProperty("bench.threads", "16"))
                 .addProperty("exchange.max-buffer-size", "64MB")
                 // TestingNodeModule directly binds a loopback NodeConfig instance.
                 // Configure that instance before NodeInfo and the HTTP listener are created.
-                .setAdditionalModule(binder -> binder.bindListener(Matchers.only(TypeLiteral.get(NodeConfig.class)), new TypeListener()
-                {
-                    @Override
-                    public <I> void hear(TypeLiteral<I> type, TypeEncounter<I> encounter)
+                .setAdditionalModule(binder -> {
+                    newSetBinder(binder, Filter.class).addBinding().toInstance(ingress);
+                    binder.bindListener(Matchers.only(TypeLiteral.get(NodeConfig.class)), new TypeListener()
                     {
-                        encounter.register((InjectionListener<I>) value -> ((NodeConfig) value)
-                                .setNodeId(NODE)
-                                .setNodeBindIp(ADDRESS)
-                                .setNodeInternalAddress(ADDRESS)
-                                .setNodeExternalAddress(ADDRESS));
-                    }
-                }));
+                        @Override
+                        public <I> void hear(TypeLiteral<I> type, TypeEncounter<I> encounter)
+                        {
+                            encounter.register((InjectionListener<I>) value -> ((NodeConfig) value)
+                                    .setNodeId(NODE)
+                                    .setNodeBindIp(ADDRESS)
+                                    .setNodeInternalAddress(ADDRESS)
+                                    .setNodeExternalAddress(ADDRESS));
+                        }
+                    });
+                });
     }
 
     private static void recordNode(TestingTrinoServer server, Path output)

@@ -112,3 +112,11 @@ python3 -B check_types.py --spark /tmp/validation/spark --reference /tmp/validat
 The diagnostic only rounds Spark decimal outputs with more fractional digits
 than the corresponding Trino decimal type. It uses HALF_UP and checks for
 overflow. Raw mismatches remain excluded from speed comparisons.
+
+For a separate compatibility run, pass `--trino-types /path/to/types.json`
+to the Spark launcher. It declares the decimal output scale in the DataFrame
+projection and saves both schemas with the run. Five templates also require
+intermediate type handling. Q44 casts AVG before ranking, Q54 rounds before
+the integer cast, Q58 rounds both divisions, Q66 rounds before summing and
+Q84 trims CHAR padding before concatenation. Keep compatibility runs in
+their own output directory so the original results and timings remain intact.

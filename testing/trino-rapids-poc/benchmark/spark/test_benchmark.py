@@ -2,8 +2,11 @@
 from decimal import Decimal
 from pathlib import Path
 import unittest
+import json
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from benchmark import QUERIES, compare, digest, encode, execution_kind, translate
+from benchmark import QUERIES, align_expressions, compare, digest, encode, execution_kind, main, translate
 
 
 class TestSparkBenchmark(unittest.TestCase):
@@ -17,6 +20,16 @@ class TestSparkBenchmark(unittest.TestCase):
             match_scale(['["999.995"]'], ['decimal(5,2)'], ['decimal(7,3)'])
 
 
+    def test_translate_with_schema(self):
+        with TemporaryDirectory() as temp:
+            schema = Path(temp) / 'types.json'
+            schema.write_text(json.dumps({'q54': ['integer', 'bigint', 'integer']}))
+            out = Path(temp) / 'translated'
+            with patch('sys.argv', ['benchmark', '--mode', 'gpu', '--phase', 'translate',
+                                    '--output', str(out), '--queries', 'q54', '--trino-types', str(schema)]):
+                self.assertEqual(main(), 0)
+            self.assertIn('ROUND(', (out / 'sql' / 'q54.sql').read_text())
+
     def test_templates(self):
         templates = (Path(__file__).resolve().parents[3] /
                      'trino-benchmark-queries/src/main/resources/sql/trino/tpcds')
@@ -28,6 +41,17 @@ class TestSparkBenchmark(unittest.TestCase):
                 self.assertNotIn('${database}', sql)
                 self.assertNotIn("DECIMAL '", sql)
                 self.assertNotRegex(sql, r'\b(?:ASC|DESC)\b(?! NULLS LAST)')
+                adjusted = align_expressions(query, sql)
+                if query == 'q44':
+                    self.assertEqual(adjusted.count('AS DECIMAL(7,2)'), 6)
+                if query == 'q54':
+                    self.assertIn("ROUND(`revenue` / 50, 0)", adjusted)
+                if query == 'q58':
+                    self.assertEqual(adjusted.count('AS DECIMAL(38,6)'), 6)
+                if query == 'q66':
+                    self.assertEqual(adjusted.count('AS DECIMAL(38,6)'), 12)
+                if query == 'q84':
+                    self.assertEqual(adjusted.count('rtrim('), 2)
                 if query == 'q98':
                     self.assertIn("AS DECIMAL(38,6)) `revenueratio`", sql)
                 if query in ('q07', 'q27'):

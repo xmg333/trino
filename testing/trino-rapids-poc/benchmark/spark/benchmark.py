@@ -64,6 +64,45 @@ def translate(sql):
         translated)
 
 
+def align_expressions(query, sql):
+    """Optional compatibility pass for operator semantics in the fixed Trino templates."""
+    if query == 'q44':
+        # Rank and HAVING both see a scale-two AVG in Trino.
+        sql = sql.replace('`avg`(`ss_net_profit`)', 'CAST(`avg`(`ss_net_profit`) AS DECIMAL(7,2))')
+    if query == 'q54':
+        # Trino rounds decimal-to-integer casts. Spark truncates.
+        sql = sql.replace('CAST((`revenue` / 50) AS INTEGER)', 'CAST(ROUND(`revenue` / 50, 0) AS INTEGER)')
+    if query == 'q58':
+        # DESCRIBE OUTPUT gives DECIMAL(38,6) for both nested divisions.
+        for channel in ('ss', 'cs', 'ws'):
+            ratio = f'(`{channel}_item_rev` / ((CAST(`ss_item_rev` AS DECIMAL(16,7)) + `cs_item_rev`) + `ws_item_rev`))'
+            sql = sql.replace(f'({ratio} / 3)', f'CAST((CAST({ratio} AS DECIMAL(38,6)) / 3) AS DECIMAL(38,6))')
+    if query == 'q66':
+        # Round per-square-foot revenue within each branch before summing.
+        sql = re.sub(r'`sum`\((\(`[a-z]{3}_sales` / `w_warehouse_sq_ft`\))\)',
+                     r'`sum`(CAST(\1 AS DECIMAL(38,6)))', sql)
+    if query == 'q84':
+        # Hive stores padded CHAR values. Trino converts to VARCHAR before concat.
+        for column in ('c_last_name', 'c_first_name'):
+            sql = sql.replace(f'`{column}`', f'rtrim(`{column}`)')
+    return sql
+
+
+def cast_output(frame, expected):
+    """Match only decimal output types declared by Trino. Preserve positional columns."""
+    from pyspark.sql import functions as sf
+    if len(expected) != len(frame.columns):
+        raise ValueError("Unexpected result width")
+    names = [f'field_{i}' for i in range(len(expected))]
+    columns = []
+    for name, target, field in zip(names, expected, frame.schema.fields):
+        col = sf.col(name)
+        if re.fullmatch(r'decimal\(\d+,\s*\d+\)', target) and field.dataType.simpleString().startswith('decimal'):
+            col = col.cast(target)
+        columns.append(col.alias(field.name))
+    return frame.toDF(*names).select(*columns)
+
+
 def encode(row):
     def field(value):
         if value is None:
@@ -180,7 +219,7 @@ def execution_kind(operators):
             "placement": "cpu" if not gpu else "mixed" if cpu else "gpu"}
 
 
-def run_query(spark, args, query, sql, iteration):
+def run_query(spark, args, query, sql, iteration, schema=None):
     tag = f"{iteration:03}-{query}"
     spark.sparkContext.setJobGroup(tag, query, interruptOnCancel=True)
     record = {"query": query, "iteration": iteration, "warmup": iteration < args.warmups,
@@ -188,6 +227,9 @@ def run_query(spark, args, query, sql, iteration):
     start = time.monotonic_ns()
     try:
         frame = spark.sql(sql)
+        if schema is not None:
+            frame = cast_output(frame, schema)
+            record["target_types"] = schema
         execution = frame._jdf.queryExecution()
         if args.phase == "analyze":
             (args.output / "plans" / f"{tag}.txt").write_text(execution.analyzed().toString())
@@ -240,6 +282,7 @@ def arguments():
     parser.add_argument('--concurrency', type=int, default=1)
     parser.add_argument('--warmups', type=int, default=2)
     parser.add_argument('--rounds', type=int, default=5)
+    parser.add_argument('--trino-types', type=Path, help='Opt in to Trino decimal, rounding and CHAR compatibility casts')
     parser.add_argument('--reference', type=Path, help='Directory of positional JSONL query results')
     parser.add_argument('--tolerance', type=float, default=1e-9)
     parser.add_argument('--require-all-gpu', action='store_true')
@@ -259,10 +302,16 @@ def main():
     for subdir in ("sql", "rows", "plans"):
         (args.output / subdir).mkdir()
     sql = {}
+    schemas = json.loads(args.trino_types.read_text()) if args.trino_types else {}
+    if args.trino_types:
+        missing = set(args.queries) - schemas.keys()
+        if missing:
+            raise ValueError(f'Missing Trino schema for {sorted(missing)}')
+        (args.output / 'trino-types.json').write_text(json.dumps(schemas))
     for query in args.queries:
         text = translate((args.templates / f"{query}.sql").read_text())
-        (args.output / "sql" / f"{query}.sql").write_text(text)
-        sql[query] = text
+        sql[query] = align_expressions(query, text) if args.trino_types else text
+        (args.output / "sql" / f"{query}.sql").write_text(sql[query])
     if args.phase == "translate":
         return 0
 
@@ -286,7 +335,7 @@ def main():
         rounds = args.warmups + args.rounds if args.phase == 'measure' else 1
         with (args.output / 'results.jsonl').open('w') as output, ThreadPoolExecutor(args.concurrency) as pool:
             for iteration in range(rounds):
-                futures = [pool.submit(run_query, spark, args, query, text, iteration)
+                futures = [pool.submit(run_query, spark, args, query, text, iteration, schemas.get(query))
                            for query, text in sql.items()]
                 for future in futures:
                     record = future.result()

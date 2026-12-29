@@ -18,15 +18,19 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.operator.PagesIndex;
+import io.trino.operator.RapidsBackend;
 import io.trino.operator.join.JoinBridge;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.OuterPositionIterator;
 import io.trino.operator.join.TrackingLookupSourceSupplier;
 import io.trino.spi.type.Type;
+import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -63,6 +67,10 @@ public final class PartitionedLookupSourceFactory
 
     @GuardedBy("this")
     private TrackingLookupSourceSupplier lookupSourceSupplier;
+
+    @GuardedBy("this")
+    @Nullable
+    private RapidsJoinPayload payload;
 
     @GuardedBy("this")
     private final List<SettableFuture<LookupSource>> lookupSourceFutures = new ArrayList<>();
@@ -158,6 +166,27 @@ public final class PartitionedLookupSourceFactory
         return partitionsNoLongerNeeded;
     }
 
+    synchronized void registerPayload(int partition, PagesIndex index, List<Integer> outputChannels)
+    {
+        // RIGHT and FULL joins mark visited build rows inside LookupSource.appendTo.
+        if (outer || destroyed.isDone() || !RapidsJoinPayload.supports(outputTypes)) {
+            return;
+        }
+        if (payload == null) {
+            var backend = RapidsBackend.availableBackend();
+            if (backend.isEmpty()) {
+                return;
+            }
+            payload = new RapidsJoinPayload(outputTypes, partitions.length, backend.orElseThrow()::buildJoinPayload);
+        }
+        payload.register(partition, index, outputChannels);
+    }
+
+    synchronized Optional<RapidsJoinPayload> payload()
+    {
+        return Optional.ofNullable(payload).filter(RapidsJoinPayload::ready);
+    }
+
     private void supplyLookupSources()
     {
         List<SettableFuture<LookupSource>> lookupSourceFutures;
@@ -208,10 +237,18 @@ public final class PartitionedLookupSourceFactory
     @Override
     public synchronized void destroy()
     {
-        freePartitions();
+        try {
+            if (payload != null) {
+                payload.close();
+                payload = null;
+            }
+        }
+        finally {
+            freePartitions();
 
-        // Setting destroyed must be last because it's a part of the state exposed by isDestroyed() without synchronization.
-        destroyed.set(null);
+            // Setting destroyed must be last because it's a part of the state exposed by isDestroyed() without synchronization.
+            destroyed.set(null);
+        }
     }
 
     private void freePartitions()

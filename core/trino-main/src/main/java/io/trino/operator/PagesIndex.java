@@ -27,6 +27,7 @@ import io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate;
 import io.trino.operator.join.JoinHashSupplier;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.LookupSourceSupplier;
+import io.trino.operator.join.RapidsMultiKeyJoin;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
@@ -655,6 +656,9 @@ public class PagesIndex
             List<Integer> joinChannels)
     {
         long bytes = getEstimatedMemoryRequiredToCreateLookupSource(hashArraySizeSupplier, sortChannel, joinChannels);
+        if (joinChannels.size() > 1 && RapidsMultiKeyJoin.builderFor(session, positionCount, joinChannels.stream().map(types::get).toList()).isPresent()) {
+            bytes += RapidsMultiKeyJoin.estimatedSize(positionCount, joinChannels.size());
+        }
         boolean integerKey = joinChannels.size() == 1 && types.get(joinChannels.getFirst()).equals(INTEGER);
         if ((integerKey || getSingleBigintJoinChannel(joinChannels, types).isPresent()) &&
                 positionCount <= IncrementalLoadFactorHashArraySizeSupplier.THRESHOLD_50 &&

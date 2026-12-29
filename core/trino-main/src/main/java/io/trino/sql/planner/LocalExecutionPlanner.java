@@ -82,6 +82,7 @@ import io.trino.operator.PartitionFunction;
 import io.trino.operator.RapidsBackend;
 import io.trino.operator.RapidsBackend.Reduction;
 import io.trino.operator.RapidsFilterProjectOperator;
+import io.trino.operator.RapidsPipeline;
 import io.trino.operator.RowNumberOperator;
 import io.trino.operator.ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory;
 import io.trino.operator.SetBuilderOperator.SetBuilderOperatorFactory;
@@ -138,6 +139,7 @@ import io.trino.operator.join.spilling.PartitionedLookupSourceFactory;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputFactory;
 import io.trino.operator.output.PositionsAppenderFactory;
 import io.trino.operator.output.SkewedPartitionRebalancer;
+import io.trino.operator.output.TaskOutputOperator;
 import io.trino.operator.output.TaskOutputOperator.TaskOutputFactory;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
@@ -676,6 +678,19 @@ public class LocalExecutionPlanner
                         physicalOperation),
                 context);
 
+        if (SystemSessionProperties.getRapidsMode(session) == SystemSessionProperties.RapidsMode.STRICT) {
+            var unsupported = context.getDriverFactories().stream()
+                    .flatMap(driver -> driver.getOperatorFactories().stream())
+                    .filter(factory -> !(factory instanceof RapidsPipeline.Factory))
+                    .filter(factory -> !(factory instanceof TableScanOperatorFactory scan && scan.isFused()))
+                    .filter(factory -> !(factory instanceof TaskOutputOperator.TaskOutputOperatorFactory))
+                    .map(factory -> factory.getClass().getSimpleName())
+                    .distinct()
+                    .toList();
+            if (!unsupported.isEmpty()) {
+                throw new TrinoException(io.trino.spi.StandardErrorCode.NOT_SUPPORTED, "RAPIDS STRICT requires GPU implementations for " + unsupported);
+            }
+        }
         return new LocalExecutionPlan(context.getDriverFactories(), partitionedSourceOrder);
     }
 
@@ -762,6 +777,15 @@ public class LocalExecutionPlanner
 
         private void addDriverFactory(boolean inputDriver, boolean outputDriver, List<OperatorFactory> operatorFactories, OptionalInt driverInstances)
         {
+            if (operatorFactories.size() >= 2 &&
+                    operatorFactories.getFirst() instanceof TableScanOperatorFactory scan &&
+                    operatorFactories.get(1) instanceof RapidsPipeline.Factory pipeline) {
+                scan.fuse(pipeline);
+                operatorFactories = ImmutableList.<OperatorFactory>builder()
+                        .add(scan)
+                        .addAll(operatorFactories.subList(2, operatorFactories.size()))
+                        .build();
+            }
             driverFactories.add(new DriverFactory(getNextPipelineId(), inputDriver, outputDriver, operatorFactories, driverInstances));
         }
 
@@ -1861,7 +1885,26 @@ public class LocalExecutionPlanner
 
             // A global top N can only contain candidates from the top N of each page.
             // Keep the normal TopN operator to merge candidates across pages.
-            if (sortTypes.equals(List.of(BIGINT)) && node.getCount() > 0) {
+            if (SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF && node.getCount() > 0) {
+                var ordering = RapidsBackend.forSession(session).flatMap(backend -> backend.ordering(sortTypes, sortOrders));
+                if (ordering.isPresent()) {
+                    int limit = toIntExact(node.getCount());
+                    int[] keys = sortChannels.stream().mapToInt(Integer::intValue).toArray();
+                    OperatorFactory candidates = new RapidsFilterProjectOperator.Factory(
+                            "RapidsTopNCandidates",
+                            context.getNextOperatorId(),
+                            node.getId(),
+                            page -> {
+                                if (page.getPositionCount() <= limit || page.getPositionCount() < 4096) {
+                                    return page;
+                                }
+                                return page.copyPositions(ordering.orElseThrow().apply(page.getColumns(keys)), 0, limit);
+                            },
+                            source.getTypes());
+                    source = new PhysicalOperation(candidates, source.getLayout(), source);
+                }
+            }
+            else if (sortTypes.equals(List.of(BIGINT)) && node.getCount() > 0) {
                 Optional<RapidsBackend> backend = RapidsBackend.forSession(session);
                 if (backend.isPresent()) {
                     int channel = getOnlyElement(sortChannels);
@@ -2014,6 +2057,24 @@ public class LocalExecutionPlanner
         {
             PhysicalOperation source = node.getSource().accept(this, context);
 
+            if (SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF) {
+                var factories = source.getOperatorFactories();
+                boolean fuse = factories.getLast() instanceof RapidsPipeline.Factory input && input.pipeline().measures().isEmpty();
+                RapidsPipeline input = fuse ? ((RapidsPipeline.Factory) factories.getLast()).pipeline() : RapidsPipeline.input(source.getTypes());
+                var pipeline = input.aggregate(node, source.getLayout());
+                if (pipeline.isPresent()) {
+                    var plan = pipeline.orElseThrow();
+                    var compiled = RapidsBackend.forSession(session).flatMap(backend -> backend.compile(plan));
+                    if (compiled.isPresent()) {
+                        var factory = new RapidsPipeline.Factory(context.getNextOperatorId(), node.getId(), plan, compiled.orElseThrow());
+                        var operators = ImmutableList.<OperatorFactory>builder()
+                                .addAll(factories.subList(0, factories.size() - (fuse ? 1 : 0)))
+                                .add(factory)
+                                .build();
+                        return new PhysicalOperation(operators, makeLayout(node));
+                    }
+                }
+            }
             if (node.getGroupingKeys().isEmpty()) {
                 return planGlobalAggregation(node, source, context);
             }
@@ -2192,6 +2253,19 @@ public class LocalExecutionPlanner
             }
 
             if ((isRapidsEnabled(session) || isRapidsFilterEnabled(session)) && filterExpression.isPresent() && dynamicFilter == DynamicFilter.EMPTY) {
+                if (SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF) {
+                    var pipeline = RapidsPipeline.filter(PhysicalOperation.toTypes(sourceLayout), filterExpression.orElseThrow(), projections, sourceLayout);
+                    if (pipeline.isPresent()) {
+                        var plan = pipeline.orElseThrow();
+                        var compiled = RapidsBackend.forSession(session).flatMap(backend -> backend.compile(plan));
+                        if (compiled.isPresent()) {
+                            if (sourceNode instanceof TableScanNode scan) {
+                                source = visitTableScan(scan, context);
+                            }
+                            return new PhysicalOperation(new RapidsPipeline.Factory(context.getNextOperatorId(), planNodeId, plan, compiled.orElseThrow()), outputMappings, source);
+                        }
+                    }
+                }
                 var processor = RapidsFilterProjectOperator.processor(filterExpression.get(), projections, sourceLayout);
                 if (processor.isPresent()) {
                     // Preserve the connector's column order and split handling when separating a fused scan.

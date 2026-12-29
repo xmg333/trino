@@ -62,6 +62,18 @@ public class TableScanOperator
         private final List<ColumnHandle> columns;
         private final List<Type> columnTypes;
         private boolean closed;
+        private Optional<RapidsPipeline.Factory> pipeline = Optional.empty();
+
+        public void fuse(RapidsPipeline.Factory factory)
+        {
+            checkState(pipeline.isEmpty() && !closed, "Cannot replace an active pipeline");
+            pipeline = Optional.of(factory);
+        }
+
+        public boolean isFused()
+        {
+            return pipeline.isPresent();
+        }
 
         public TableScanOperatorFactory(
                 int operatorId,
@@ -94,7 +106,7 @@ public class TableScanOperator
         public SourceOperator createOperator(DriverContext driverContext)
         {
             checkState(!closed, "Factory is already closed");
-            OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, Optional.of(sourceId), TableScanOperator.class.getSimpleName());
+            OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, Optional.of(sourceId), isFused() ? "RapidsScanPipeline" : TableScanOperator.class.getSimpleName());
 
             TableScanOperator operator = new TableScanOperator(
                     operatorContext,
@@ -103,12 +115,13 @@ public class TableScanOperator
                     table,
                     tableCredentials,
                     columns);
+            operator.pipeline = pipeline;
             pageSourceProvider.retain();
 
             if (isSourcePagesValidationEnabled(operatorContext.getSession())) {
                 return new OutputValidatingSourceOperator(
                         operator,
-                        columnTypes,
+                        pipeline.map(factory -> factory.pipeline().outputTypes()).orElse(columnTypes),
                         () -> "TableScanOperator(%s); taskId=%s; operatorId=%s".formatted(table, operatorContext.getDriverContext().getTaskId(), operatorContext.getOperatorId()));
             }
             return operator;
@@ -139,6 +152,7 @@ public class TableScanOperator
     @Nullable
     private ConnectorPageSource source;
 
+    private Optional<RapidsPipeline.Factory> pipeline = Optional.empty();
     private boolean finished;
     private boolean released;
 
@@ -286,17 +300,25 @@ public class TableScanOperator
             }
         }
 
-        SourcePage sourcePage = source.getNextSourcePage();
-        Page page = null;
-        if (sourcePage != null) {
-            page = sourcePage.getPage();
+        Page page;
+        long positionCount;
+        long sizeInBytes;
+        if (pipeline.isPresent()) {
+            var result = RapidsScan.read(source, pipeline.orElseThrow(), io.trino.SystemSessionProperties.getRapidsMode(operatorContext.getSession()) == io.trino.SystemSessionProperties.RapidsMode.STRICT);
+            page = result.output();
+            positionCount = result.inputPositions();
+            sizeInBytes = result.inputBytes();
+        }
+        else {
+            SourcePage sourcePage = source.getNextSourcePage();
+            page = sourcePage == null ? null : sourcePage.getPage();
+            positionCount = page == null ? 0 : page.getPositionCount();
+            sizeInBytes = page == null ? 0 : page.getSizeInBytes();
         }
 
         // update operator stats
         long endCompletedBytes = source.getCompletedBytes();
         long endReadTimeNanos = source.getReadTimeNanos();
-        long positionCount = page == null ? 0 : page.getPositionCount();
-        long sizeInBytes = page == null ? 0 : page.getSizeInBytes();
         long endCompletedPositions = source.getCompletedPositions().orElse(completedPositions + positionCount);
         operatorContext.recordPhysicalInputWithTiming(
                 endCompletedBytes - completedBytes,

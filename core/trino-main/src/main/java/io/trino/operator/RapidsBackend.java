@@ -17,16 +17,26 @@ import io.trino.Session;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.ComparisonOperator;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.ServiceLoader;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import static io.trino.SystemSessionProperties.isRapidsEnabled;
 
 public interface RapidsBackend
 {
     boolean available();
+
+    // A provider must decline an unsupported pipeline before consuming any input.
+    default Optional<UnaryOperator<Page>> compile(RapidsPipeline pipeline)
+    {
+        return Optional.empty();
+    }
 
     // Return non-null matches in input order.
     int[] select(Block keys, ComparisonOperator operator, long value);
@@ -40,6 +50,12 @@ public interface RapidsBackend
     Page aggregate(Block keys, Reduction reduction, Optional<Block> values);
 
     int[] topN(Block keys, SortOrder order, int limit);
+
+    // The page contains only the requested keys, in sort order.
+    default Optional<Function<Page, int[]>> ordering(List<Type> types, List<SortOrder> orders)
+    {
+        return Optional.empty();
+    }
 
     // Index into the unique build keys for each probe, or -1 for a miss.
     int[] probe(long[] build, long[] probes);
@@ -57,6 +73,39 @@ public interface RapidsBackend
 
         @Override
         default void close() {}
+    }
+
+    // Column-major, distinct, non-null INTEGER/BIGINT tuples. Decline before creating device state.
+    // The host columns are temporary and must not be retained by the index.
+    default Optional<MultiKeyJoinIndex> buildMultiKeyJoin(long[][] buildColumns)
+    {
+        return Optional.empty();
+    }
+
+    interface MultiKeyJoinIndex
+            extends AutoCloseable
+    {
+        // One index into the build tuples per non-null probe tuple in input order, or -1 for a miss.
+        int[] probe(long[][] probeColumns);
+
+        @Override
+        default void close() {}
+    }
+
+    // One list of blocks per output column, in partition and row order. Do not retain host blocks.
+    default Optional<JoinPayload> buildJoinPayload(List<Type> types, List<List<Block>> columns, int rows)
+    {
+        return Optional.empty();
+    }
+
+    interface JoinPayload
+            extends AutoCloseable
+    {
+        // Each position selects one build row. The positive sentinel "rows" requests a null row.
+        Page gather(int[] positions);
+
+        @Override
+        void close();
     }
 
     // Stable permutation by partition ID. Only the first rows entries are valid.

@@ -106,7 +106,16 @@ public class JoinHashSupplier
         OptionalInt channel = integerKey && backend.isPresent() ? OptionalInt.of(joinChannels.getFirst()) : singleBigintJoinChannel;
         this.pagesHash = switch (getPagesHashType(addresses, channel)) {
             case BIGINT -> new BigintPagesHash(addresses, pagesHashStrategy, positionLinksFactoryBuilder, hashArraySizeSupplier, pages, channel.orElseThrow(), integerKey, backend);
-            case DEFAULT -> new DefaultPagesHash(addresses, pagesHashStrategy, channels, positionCounts, joinChannels, hashGenerator, positionLinksFactoryBuilder, hashArraySizeSupplier);
+            case DEFAULT -> new DefaultPagesHash(
+                    addresses,
+                    pagesHashStrategy,
+                    channels,
+                    positionCounts,
+                    joinChannels,
+                    hashGenerator,
+                    positionLinksFactoryBuilder,
+                    hashArraySizeSupplier,
+                    RapidsMultiKeyJoin.builderFor(session, addresses.size(), hashGenerator.getHashChannelTypes()));
         };
         this.positionLinks = positionLinksFactoryBuilder.isEmpty() ? Optional.empty() : Optional.of(positionLinksFactoryBuilder.build());
     }

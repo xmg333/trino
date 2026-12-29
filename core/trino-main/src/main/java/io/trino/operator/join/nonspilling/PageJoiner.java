@@ -15,6 +15,7 @@ package io.trino.operator.join.nonspilling;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.DriverYieldSignal;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.WorkProcessor;
@@ -39,6 +40,7 @@ import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
 import static io.trino.operator.WorkProcessor.TransformationState.ofResult;
 import static io.trino.operator.WorkProcessor.TransformationState.yielded;
 import static io.trino.operator.join.JoinType.FULL_OUTER;
+import static io.trino.operator.join.JoinType.INNER;
 import static io.trino.operator.join.JoinType.PROBE_OUTER;
 import static java.util.Objects.requireNonNull;
 
@@ -52,6 +54,11 @@ public class PageJoiner
     private final LookupJoinPageBuilder pageBuilder;
     private final boolean probeOnOuterSide;
     private final boolean outputSingleMatch;
+    private final OperatorContext operatorContext;
+    @Nullable
+    private final PartitionedLookupSourceFactory payloadSource;
+    @Nullable
+    private LocalMemoryContext payloadMemory;
 
     @Nullable
     private LookupSource lookupSource;
@@ -67,6 +74,7 @@ public class PageJoiner
             JoinType joinType,
             boolean outputSingleMatch,
             JoinProbeFactory joinProbeFactory,
+            PartitionedLookupSourceFactory lookupSourceFactory,
             ListenableFuture<LookupSource> lookupSource,
             JoinStatisticsCounter statisticsCounter)
     {
@@ -76,6 +84,8 @@ public class PageJoiner
         this.yieldSignal = operatorContext.getDriverContext().getYieldSignal();
         this.pageBuilder = new LookupJoinPageBuilder(buildOutputTypes);
         this.outputSingleMatch = outputSingleMatch;
+        this.operatorContext = operatorContext;
+        this.payloadSource = joinType == INNER || joinType == PROBE_OUTER ? lookupSourceFactory : null;
 
         // Cannot use switch case here, because javac will synthesize an inner class and cause IllegalAccessError
         probeOnOuterSide = joinType == PROBE_OUTER || joinType == FULL_OUTER;
@@ -85,6 +95,10 @@ public class PageJoiner
     public void close()
     {
         pageBuilder.reset();
+        if (payloadMemory != null) {
+            payloadMemory.close();
+            payloadMemory = null;
+        }
         addSuccessCallback(lookupSourceFuture, LookupSource::close);
     }
 
@@ -105,6 +119,15 @@ public class PageJoiner
 
             lookupSource = requireNonNull(getDone(lookupSourceFuture));
             statisticsCounter.updateLookupSourcePositions(lookupSource.getJoinPositionCount());
+            if (payloadSource != null) {
+                var payload = payloadSource.payload();
+                if (payload.isPresent()) {
+                    payloadMemory = operatorContext.aggregateUserMemoryContext().newLocalMemoryContext("JoinPayload");
+                    if (payloadMemory.trySetBytes(LookupJoinPageBuilder.PAYLOAD_BUFFER_BYTES)) {
+                        pageBuilder.enablePayload(payload.orElseThrow(), lookupSource);
+                    }
+                }
+            }
         }
         if (probe == null) {
             probe = joinProbeFactory.createJoinProbe(probePage, lookupSource);

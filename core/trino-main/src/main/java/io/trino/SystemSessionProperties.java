@@ -224,6 +224,13 @@ public final class SystemSessionProperties
     public static final String PAGE_PARTITIONING_BUFFER_POOL_SIZE = "page_partitioning_buffer_pool_size";
     public static final String IDLE_WRITER_MIN_DATA_SIZE_THRESHOLD = "idle_writer_min_data_size_threshold";
     public static final String CLOSE_IDLE_WRITERS_TRIGGER_DURATION = "close_idle_writers_trigger_duration";
+
+    public enum RapidsMode
+    {
+        OFF, AUTO, STRICT
+    }
+
+    public static final String RAPIDS_MODE = "rapids_mode";
     public static final String RAPIDS_ENABLED = "rapids_enabled";
     public static final String RAPIDS_FILTER_ENABLED = "rapids_filter_enabled";
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
@@ -1147,6 +1154,12 @@ public final class SystemSessionProperties
                         "Stop reading one side of a join once the other side turns out to be empty",
                         featuresConfig.isJoinShortCircuitEnabled(),
                         true),
+                enumProperty(
+                        RAPIDS_MODE,
+                        "GPU pipeline selection (OFF, AUTO, STRICT). Explicit mode takes precedence over legacy RAPIDS flags",
+                        RapidsMode.class,
+                        RapidsMode.OFF,
+                        false),
                 booleanProperty(
                         RAPIDS_ENABLED,
                         "Use RAPIDS for supported filters, TopN, partial aggregation, join probes and local repartitioning",
@@ -2103,14 +2116,22 @@ public final class SystemSessionProperties
         return session.getSystemProperty(CLOSE_IDLE_WRITERS_TRIGGER_DURATION, Duration.class);
     }
 
+    public static RapidsMode getRapidsMode(Session session)
+    {
+        return session.getSystemProperty(RAPIDS_MODE, RapidsMode.class);
+    }
+
     public static boolean isRapidsEnabled(Session session)
     {
+        if (session.getSystemProperties().containsKey(RAPIDS_MODE)) {
+            return getRapidsMode(session) != RapidsMode.OFF;
+        }
         return session.getSystemProperty(RAPIDS_ENABLED, Boolean.class);
     }
 
     public static boolean isRapidsFilterEnabled(Session session)
     {
-        return session.getSystemProperty(RAPIDS_FILTER_ENABLED, Boolean.class);
+        return !session.getSystemProperties().containsKey(RAPIDS_MODE) && session.getSystemProperty(RAPIDS_FILTER_ENABLED, Boolean.class);
     }
 
     public static boolean isColumnarFilterEvaluationEnabled(Session session)

@@ -103,8 +103,13 @@ public class PartitionedLookupSource
         this.partitionGenerator = new LocalPartitionGenerator(createPagePrefixHashGenerator(hashChannelTypes, hashCompiler), lookupSources.size());
 
         this.partitionMask = lookupSources.size() - 1;
-        this.shiftSize = numberOfTrailingZeros(lookupSources.size()) + 1;
+        this.shiftSize = rowShift(lookupSources.size());
         this.outerPositionTracker = outerPositionTracker.orElse(null);
+    }
+
+    static int rowShift(int partitions)
+    {
+        return numberOfTrailingZeros(partitions) + 1;
     }
 
     @Override

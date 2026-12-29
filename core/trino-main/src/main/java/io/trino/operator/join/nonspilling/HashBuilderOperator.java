@@ -38,6 +38,8 @@ import java.util.OptionalInt;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static io.trino.SystemSessionProperties.RapidsMode.AUTO;
+import static io.trino.SystemSessionProperties.getRapidsMode;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static java.util.Objects.requireNonNull;
 
@@ -333,6 +335,9 @@ public class HashBuilderOperator
         }
         LookupSourceSupplier partition = buildLookupSource();
         localUserMemoryContext.setBytes(partition.get().getInMemorySizeInBytes() + outerPositionTrackerSizeInBytes);
+        if (getRapidsMode(operatorContext.getSession()) == AUTO) {
+            lookupSourceFactory.registerPayload(partitionIndex, index, outputChannels);
+        }
         lookupSourceNotNeeded = Optional.of(lookupSourceFactory.lendPartitionLookupSource(partitionIndex, partition));
 
         index = null;

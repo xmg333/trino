@@ -52,6 +52,7 @@ public final class DefaultPagesHash
     private final int mask;
     private final int[] keys;
     private final long size;
+    private final Optional<RapidsMultiKeyJoin> multiKeyJoin;
 
     // Native array of hashes for faster collisions resolution compared
     // to accessing values in blocks. We use bytes to reduce memory foot print
@@ -66,7 +67,8 @@ public final class DefaultPagesHash
             List<Integer> joinChannels,
             InterpretedHashGenerator hashGenerator,
             PositionLinks.FactoryBuilder positionLinks,
-            HashArraySizeSupplier hashArraySizeSupplier)
+            HashArraySizeSupplier hashArraySizeSupplier,
+            Optional<RapidsMultiKeyJoin.IndexBuilder> multiKeyBuilder)
     {
         requireNonNull(addresses, "addresses is null");
         this.positionCount = addresses.size();
@@ -119,8 +121,17 @@ public final class DefaultPagesHash
             offset += pagePositions;
         }
 
+        multiKeyJoin = multiKeyBuilder.map(builder -> new RapidsMultiKeyJoin(
+                builder, hashGenerator.getHashChannelTypes(), joinChannels, channels, blockPositionIndex, keys));
         size = sizeOf(addresses.elements()) + pagesHashStrategy.getSizeInBytes() +
-                sizeOf(keys) + sizeOf(positionToHashes) + blockPositionIndex.getRetainedSizeInBytes();
+                sizeOf(keys) + sizeOf(positionToHashes) + blockPositionIndex.getRetainedSizeInBytes() +
+                multiKeyJoin.map(RapidsMultiKeyJoin::reservedBytes).orElse(0L);
+    }
+
+    @Override
+    public void releaseJoinIndex()
+    {
+        multiKeyJoin.ifPresent(RapidsMultiKeyJoin::close);
     }
 
     private void indexRange(PositionLinks.FactoryBuilder positionLinks, int offset, int length, long[] pageHashes)
@@ -201,6 +212,12 @@ public final class DefaultPagesHash
     @Override
     public int[] getAddressIndex(int[] positions, Page hashChannelsPage, long[] rawHashes)
     {
+        if (multiKeyJoin.isPresent()) {
+            Optional<int[]> matches = multiKeyJoin.orElseThrow().probe(positions, hashChannelsPage);
+            if (matches.isPresent()) {
+                return matches.orElseThrow();
+            }
+        }
         int positionCount = positions.length;
         int[] hashPositions = calculateHashPositions(positions, rawHashes, positionCount);
 

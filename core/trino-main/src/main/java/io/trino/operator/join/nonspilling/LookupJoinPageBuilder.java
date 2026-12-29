@@ -20,11 +20,14 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Verify.verify;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static java.util.Objects.requireNonNull;
@@ -37,6 +40,12 @@ import static java.util.Objects.requireNonNull;
  */
 public class LookupJoinPageBuilder
 {
+    static final long PAYLOAD_BUFFER_BYTES = sizeOfLongArray(MAX_BATCH_SIZE) + sizeOfIntArray(MAX_BATCH_SIZE);
+
+    private record PendingBuild(RapidsJoinPayload payload, LookupSource lookup, long[] positions) {}
+
+    @Nullable
+    private PendingBuild pending;
     private final IntArrayList probeIndexBuilder = new IntArrayList();
     private final PageBuilder buildPageBuilder;
     private final int buildOutputChannelCount;
@@ -54,9 +63,19 @@ public class LookupJoinPageBuilder
 
     public boolean isFull()
     {
-        return estimatedProbeBlockBytes + buildPageBuilder.getSizeInBytes() >= DEFAULT_MAX_PAGE_SIZE_IN_BYTES ||
-                buildPageBuilder.getPositionCount() >= MAX_BATCH_SIZE ||
+        long buildBytes = buildPageBuilder.getSizeInBytes();
+        if (pending != null && buildPageBuilder.isEmpty()) {
+            buildBytes = (long) probeIndexBuilder.size() * pending.payload().rowBytes();
+        }
+        return estimatedProbeBlockBytes + buildBytes >= DEFAULT_MAX_PAGE_SIZE_IN_BYTES ||
+                probeIndexBuilder.size() >= MAX_BATCH_SIZE ||
                 buildPageBuilder.isFull();
+    }
+
+    void enablePayload(RapidsJoinPayload payload, LookupSource lookup)
+    {
+        verify(isEmpty());
+        pending = new PendingBuild(payload, lookup, new long[MAX_BATCH_SIZE]);
     }
 
     public boolean isEmpty()
@@ -92,6 +111,10 @@ public class LookupJoinPageBuilder
         appendProbeIndex(probe);
 
         // build side
+        if (pending != null && !probe.areProbeJoinChannelsRunLengthEncoded()) {
+            pending.positions()[probeIndexBuilder.size() - 1] = joinPosition;
+            return;
+        }
         buildPageBuilder.declarePosition();
         lookupSource.appendTo(joinPosition, buildPageBuilder, 0);
     }
@@ -105,6 +128,15 @@ public class LookupJoinPageBuilder
         appendProbeIndex(probe);
 
         // build side
+        if (pending != null && !probe.areProbeJoinChannelsRunLengthEncoded()) {
+            pending.positions()[probeIndexBuilder.size() - 1] = -1;
+            return;
+        }
+        appendNull();
+    }
+
+    private void appendNull()
+    {
         buildPageBuilder.declarePosition();
         for (int i = 0; i < buildOutputChannelCount; i++) {
             buildPageBuilder.getBlockBuilder(i).appendNull();
@@ -123,7 +155,27 @@ public class LookupJoinPageBuilder
         }
 
         int outputPositions = probeIndexBuilder.size();
-        verify(buildPageBuilder.getPositionCount() == outputPositions);
+        Page gathered = null;
+        if (pending != null && outputPositions > 0 && !probe.areProbeJoinChannelsRunLengthEncoded()) {
+            gathered = pending.payload().gather(pending.positions(), outputPositions).orElse(null);
+            if (gathered == null) {
+                // Replay final matches only. Never rerun a join filter, or advance a duplicate chain twice.
+                for (int row = 0; row < outputPositions; row++) {
+                    long position = pending.positions()[row];
+                    if (position < 0) {
+                        appendNull();
+                    }
+                    else {
+                        buildPageBuilder.declarePosition();
+                        pending.lookup().appendTo(position, buildPageBuilder, 0);
+                    }
+                }
+                if (!pending.payload().ready()) {
+                    pending = null;
+                }
+            }
+        }
+        verify(gathered != null || buildPageBuilder.getPositionCount() == outputPositions);
 
         int[] probeOutputChannels = probe.getOutputChannels();
         Block[] blocks = new Block[probeOutputChannels.length + buildOutputChannelCount];
@@ -153,7 +205,7 @@ public class LookupJoinPageBuilder
 
         int offset = probeOutputChannels.length;
         for (int i = 0; i < buildOutputChannelCount; i++) {
-            blocks[offset + i] = buildPageBuilder.getBlockBuilder(i).build();
+            blocks[offset + i] = gathered == null ? buildPageBuilder.getBlockBuilder(i).build() : gathered.getBlock(i);
             verify(blocks[offset + i].getPositionCount() == outputPositions);
         }
         return new Page(outputPositions, blocks);

@@ -543,7 +543,7 @@ public class WindowOperator
                 pagesIndexOrdering = null;
             }
             else {
-                pagesIndexOrdering = pagesIndexWithHashStrategies.pagesIndex.createPagesIndexComparator(orderChannels, ordering);
+                pagesIndexOrdering = RapidsOrdering.create(operatorContext, pagesIndexWithHashStrategies.pagesIndex, orderChannels, ordering);
             }
             this.memoryContext = operatorContext.aggregateUserMemoryContext().newLocalMemoryContext(PagesToPagesIndexes.class.getSimpleName());
         }
@@ -700,7 +700,7 @@ public class WindowOperator
                 this.inMemoryPagesIndexOrdering = null;
             }
             else {
-                this.inMemoryPagesIndexOrdering = inMemoryPagesIndexWithHashStrategies.pagesIndex.createPagesIndexComparator(orderChannels, ordering);
+                this.inMemoryPagesIndexOrdering = RapidsOrdering.create(operatorContext, inMemoryPagesIndexWithHashStrategies.pagesIndex, orderChannels, ordering);
             }
             this.localUserMemoryContext = operatorContext.aggregateUserMemoryContext().newLocalMemoryContext(SpillablePagesToPagesIndexes.class.getSimpleName());
             this.localRevocableMemoryContext = operatorContext.aggregateRevocableMemoryContext().newLocalMemoryContext(SpillablePagesToPagesIndexes.class.getSimpleName());

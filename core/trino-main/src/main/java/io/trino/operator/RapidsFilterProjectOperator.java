@@ -59,6 +59,18 @@ public final class RapidsFilterProjectOperator
             new LinkedBlockingQueue<>(),
             Thread.ofPlatform().daemon().name("rapids-page-", 0).factory());
 
+    private static final ThreadPoolExecutor PIPELINE_EXECUTOR = new ThreadPoolExecutor(
+            4,
+            4,
+            30,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            Thread.ofPlatform().daemon().name("rapids-pipeline-", 0).factory());
+
+    static {
+        PIPELINE_EXECUTOR.allowCoreThreadTimeOut(true);
+    }
+
     public static Optional<UnaryOperator<Page>> processor(Expression predicate, List<Expression> projections, Map<Symbol, Integer> layout)
     {
         List<Expression> terms = extractConjuncts(predicate);
@@ -218,13 +230,20 @@ public final class RapidsFilterProjectOperator
     private final OperatorContext context;
     private final UnaryOperator<Page> processor;
     private final Optional<PageBuilder> batch;
+    private final int targetRows;
+    private final int targetBytes;
+    private final ThreadPoolExecutor executor;
     private ListenableFuture<Page> pending;
     private ListenableFuture<Void> blocked = NOT_BLOCKED;
     private boolean finishing;
 
     private RapidsFilterProjectOperator(OperatorContext context, UnaryOperator<Page> processor, List<Type> inputTypes)
     {
-        this.batch = inputTypes.isEmpty() ? Optional.empty() : Optional.of(PageBuilder.withMaxPageSize(TARGET_BYTES, inputTypes));
+        boolean pipeline = io.trino.SystemSessionProperties.getRapidsMode(context.getSession()) != io.trino.SystemSessionProperties.RapidsMode.OFF;
+        executor = pipeline ? PIPELINE_EXECUTOR : EXECUTOR;
+        targetRows = pipeline ? 262_144 : TARGET_ROWS;
+        targetBytes = pipeline ? 16 << 20 : TARGET_BYTES;
+        this.batch = inputTypes.isEmpty() ? Optional.empty() : Optional.of(PageBuilder.withMaxPageSize(targetBytes, inputTypes));
         this.context = context;
         this.processor = processor;
     }
@@ -257,7 +276,7 @@ public final class RapidsFilterProjectOperator
 
         PageBuilder builder = batch.orElseThrow();
         int rows = input.getPositionCount();
-        if (builder.isEmpty() && (rows >= TARGET_ROWS || input.getSizeInBytes() >= TARGET_BYTES)) {
+        if (builder.isEmpty() && (rows >= targetRows || input.getSizeInBytes() >= targetBytes)) {
             submit(input);
             return;
         }
@@ -265,7 +284,7 @@ public final class RapidsFilterProjectOperator
             builder.getBlockBuilder(channel).appendBlockRange(input.getBlock(channel), 0, rows);
         }
         builder.declarePositions(rows);
-        if (builder.isFull() || builder.getPositionCount() >= TARGET_ROWS) {
+        if (builder.isFull() || builder.getPositionCount() >= targetRows) {
             flush(builder);
         }
         else {
@@ -284,7 +303,7 @@ public final class RapidsFilterProjectOperator
     {
         context.localUserMemoryContext().setBytes(input.getRetainedSizeInBytes() + batch.map(PageBuilder::getRetainedSizeInBytes).orElse(0L));
         UnaryOperator<Page> operation = processor;
-        pending = Futures.submit(() -> operation.apply(input), EXECUTOR);
+        pending = Futures.submit(() -> operation.apply(input), executor);
         blocked = Futures.transform(pending, _ -> null, directExecutor());
     }
 

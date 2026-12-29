@@ -7,6 +7,16 @@ from benchmark import QUERIES, compare, digest, encode, execution_kind, translat
 
 
 class TestSparkBenchmark(unittest.TestCase):
+    def test_diagnose_decimal_scales(self):
+        from check_types import match_scale
+        result, fields = match_scale(['["-1.235",null,"01"]'], ['decimal(7,2)', 'decimal(7,2)', 'char(2)'],
+                                     ['decimal(8,3)', 'decimal(8,4)', 'string'])
+        self.assertEqual(result, ['["-1.24",null,"01"]'])
+        self.assertEqual(fields, [1, 2])
+        with self.assertRaises(ValueError):
+            match_scale(['["999.995"]'], ['decimal(5,2)'], ['decimal(7,3)'])
+
+
     def test_templates(self):
         templates = (Path(__file__).resolve().parents[3] /
                      'trino-benchmark-queries/src/main/resources/sql/trino/tpcds')

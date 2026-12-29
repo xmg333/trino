@@ -96,3 +96,19 @@ The translator explicitly casts three decimal averages in Q07 and Q27 to
 DECIMAL(7,2) and the Q98 revenue ratio to DECIMAL(38,6) to match Trino's result
 scale. Every translated SQL file is retained. Numeric and order differences
 outside these template adjustments remain visible in the report.
+
+## Check result scales independently
+
+Run the packaged Sf100Types class in the Trino test JVM from the application
+directory. Pass an output JSON file followed by the query names. It calls
+DESCRIBE OUTPUT on the prepared statements. Compare that schema with the
+raw Spark output to classify decimal-scale differences after the run.
+
+```bash
+python3 -B check_types.py --spark /tmp/validation/spark --reference /tmp/validation/cpu/rows \
+    --types /tmp/types.json --output /tmp/decimal-diagnostics.csv
+```
+
+The diagnostic only rounds Spark decimal outputs with more fractional digits
+than the corresponding Trino decimal type. It uses HALF_UP and checks for
+overflow. Raw mismatches remain excluded from speed comparisons.

@@ -44,6 +44,7 @@ metadata:
   name: trino-sf100-worker-1
   namespace: hpc-bench
   labels:
+    app.kubernetes.io/component: sf100-worker
     app.kubernetes.io/name: trino-sf100-distributed
   annotations:
     volcano.sh/queue-name: hpc-bench
@@ -53,6 +54,14 @@ spec:
   restartPolicy: Never
   automountServiceAccountToken: false
   activeDeadlineSeconds: 86400
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: trino-sf100-distributed
+              app.kubernetes.io/component: sf100-worker
+          topologyKey: kubernetes.io/hostname
   nodeSelector:
     nvidia.com/gpu.product: NVIDIA-A800-80GB-PCIe
   containers:
@@ -90,6 +99,7 @@ metadata:
   name: trino-sf100-worker-2
   namespace: hpc-bench
   labels:
+    app.kubernetes.io/component: sf100-worker
     app.kubernetes.io/name: trino-sf100-distributed
   annotations:
     volcano.sh/queue-name: hpc-bench
@@ -99,6 +109,14 @@ spec:
   restartPolicy: Never
   automountServiceAccountToken: false
   activeDeadlineSeconds: 86400
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: trino-sf100-distributed
+              app.kubernetes.io/component: sf100-worker
+          topologyKey: kubernetes.io/hostname
   nodeSelector:
     nvidia.com/gpu.product: NVIDIA-A800-80GB-PCIe
   containers:

@@ -446,11 +446,11 @@ def markdown(queries, runs, summary, comparisons, results, baseline):
                    ([arm] + [fmt(r.get(key)) for key in ('gpu_avg_pct', 'gpu_peak_pct', 'gpu_peak_mib',
                                                           'gpu_avg_w', 'gpu_peak_w', 'gpu_j', 'gpu_coverage')]
                     for arm, r in summary.items()))
-    lines += table(['组别', 'RMM 分配峰值 MiB', '查询结束时 RMM 最大值 MiB', 'Trino 内存预留峰值 MiB'],
+    lines += table(['组别', 'RMM 查询增量峰值 MiB', '查询结束时 RMM 最大值 MiB', 'Trino 内存预留峰值 MiB'],
                    ([arm] + [fmt(r.get(key), MIB) for key in ('rmm_peak_bytes', 'max_rmm_end_bytes',
                                                               'reservation_peak_bytes')]
                     for arm, r in summary.items()))
-    lines += ['JVM 核秒按每秒 100 tick 插值，RSS 按 4096 字节页换算。GPU 按 UTC、设备 0 的整卡读数计算，'
+    lines += ['RMM 增量从每条查询开始时清零，查询结束时的用量包含显存缓存。JVM 核秒按每秒 100 tick 插值，RSS 按 4096 字节页换算。GPU 按 UTC、设备 0 的整卡读数计算，'
               '间隔超过 1 秒的缺口跳过。覆盖率取 0 至 1，短查询仅为近似值。并发时只报告整组资源。'
               '缺失或未采集项记为 —。', '', '## GPU 算子、ORC 与传输', '']
     lines += table(['组别', 'GPU 命中 SQL', 'ORC 命中 SQL', 'ORC split', 'ORC 回退', '过滤批', '聚合批',

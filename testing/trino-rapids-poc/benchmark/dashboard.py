@@ -344,7 +344,7 @@ function headline() {
 
 const matrix = {
   '硬件用量':[['活跃 s','active_s',2],['CPU 核秒','cpu_core_s',1],['平均核数','avg_cores',2],['RSS 峰值 GiB','rss_peak_mib',2,1024],['显存峰值 GiB','gpu_peak_mib',2,1024],['GPU 平均 W','gpu_avg_w',1],['GPU 能耗 kJ','gpu_j',2,1000]],
-  'GPU 采样':[['平均利用率 %','gpu_avg_pct',1],['峰值利用率 %','gpu_peak_pct',1],['平均 W','gpu_avg_w',1],['峰值 W','gpu_peak_w',1],['RMM 峰值 GiB','rmm_peak_bytes',2,gib],['GPU 覆盖 %','gpu_coverage',1,.01],['JVM 覆盖 %','jvm_coverage',1,.01]],
+  'GPU 采样':[['平均利用率 %','gpu_avg_pct',1],['峰值利用率 %','gpu_peak_pct',1],['平均 W','gpu_avg_w',1],['峰值 W','gpu_peak_w',1],['RMM 查询增量峰值 GiB','rmm_peak_bytes',2,gib],['GPU 覆盖 %','gpu_coverage',1,.01],['JVM 覆盖 %','jvm_coverage',1,.01]],
   '读取与传输':[['Trino 读取','read_bytes',2,gib],['Spark 选中文件','scan_file_bytes',2,gib],['ORC 输入','orc_bytes',2,gib],['ORC 下载','orc_downloaded',2,gib],['流水线上传','pipeline_upload_bytes',2,gib],['流水线下载','pipeline_download_bytes',2,gib],['溢写','spilled_bytes',2,gib]],
   '执行校验':[['并发','concurrency'],['轮数','rounds'],['预热失败','warmup_failed'],['同序一致','sql_ordered_match'],['顺序不同','sql_order_differs'],['值不同','sql_mismatch'],['失败','sql_failed'],['不完整','sql_incomplete'],['结果缺失','sql_missing_rows'],['无基准','sql_no_baseline'],['未执行','sql_not_run']],
   '耗时分布':[['实测次数','measured'],['成功次数','ok'],['失败次数','failed'],['合计 s','sum_s',2],['中位 s','p50_s',3],['P95 s','p95_s',3],['活跃 s','active_s',2]],
@@ -399,7 +399,7 @@ function showResources() {
   const hint = {'读取与传输':'单位均为 GiB。Spark 选中文件大小与 Trino 物理读取量口径不同。各传输指标可能重叠，不能相加估算 PCIe 总量。',
     '耗时分布':'耗时分位数与合计基于成功尝试。并发时，合计耗时可能高于活跃时间。',
     '执行校验':'除并发、轮数和预热失败次数外，各列按 SQL 计数。预热失败单列展示。',
-    'GPU 采样':'RMM 峰值是内存管理器跟踪的分配量。整卡显存还包含预留内存池和运行时开销。'}[view] || '资源按各组实测轮次累计。峰值取实测时段内的最大值。';
+    'GPU 采样':'RMM 增量峰值按单条查询计算，常驻缓存另计。整卡显存还包含预留内存池和运行时开销。'}[view] || '资源按各组实测轮次累计。峰值取实测时段内的最大值。';
   $('coverage').innerHTML = (unequal ? '<strong class="warning">存在排除项或实测条件差异，资源总量请分别解读。</strong> ' : '')+hint;
   $('fallback').innerHTML = '<div class="scroll">'+table(['组别','GPU 命中 SQL','ORC 命中 SQL','GPU 算子或节点','回退与 CPU 节点'],arms.map(a=>
     `<tr><td>${label(a.arm)}</td><td>${number(a,'gpu_hit_queries')}</td><td>${number(a,'orc_hit_queries')}</td>

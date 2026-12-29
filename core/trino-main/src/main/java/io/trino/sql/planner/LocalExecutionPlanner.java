@@ -2055,6 +2055,12 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context)
         {
+            if (node.getStep() == PARTIAL && SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF) {
+                var fusedScan = planRapidsScanAggregation(node, context);
+                if (fusedScan.isPresent()) {
+                    return fusedScan.orElseThrow();
+                }
+            }
             PhysicalOperation source = node.getSource().accept(this, context);
 
             if (SystemSessionProperties.getRapidsMode(session) != SystemSessionProperties.RapidsMode.OFF) {
@@ -2090,6 +2096,51 @@ public class LocalExecutionPlanner
             DataSize unspillMemoryLimit = getAggregationOperatorUnspillMemoryLimit(session);
 
             return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+        }
+
+        private Optional<PhysicalOperation> planRapidsScanAggregation(AggregationNode node, LocalExecutionPlanContext context)
+        {
+            PlanNode input = node.getSource();
+            List<Expression> projections = new ArrayList<>();
+            if (input instanceof ProjectNode project) {
+                for (Symbol symbol : project.getOutputSymbols()) {
+                    projections.add(project.getAssignments().get(symbol));
+                }
+                input = project.getSource();
+            }
+            else {
+                input.getOutputSymbols().forEach(symbol -> projections.add(symbol.toSymbolReference()));
+            }
+            Optional<Expression> filter = Optional.empty();
+            if (input instanceof FilterNode predicate) {
+                filter = Optional.of(predicate.getPredicate());
+                input = predicate.getSource();
+            }
+            if (!(input instanceof TableScanNode scan) || input == node.getSource()) {
+                return Optional.empty();
+            }
+
+            // A dynamic filter is an optional hint for the connector. All static predicates
+            // must be executed, including when the connector provides ordinary host pages.
+            var layout = makeLayout(scan);
+            var pipeline = RapidsPipeline.project(PhysicalOperation.toTypes(layout), filter.flatMap(this::getStaticFilter), projections, layout)
+                    .flatMap(project -> project.aggregate(node, makeLayout(node.getSource())));
+            if (pipeline.isEmpty()) {
+                return Optional.empty();
+            }
+            var plan = pipeline.orElseThrow();
+            var operation = RapidsBackend.forSession(session).flatMap(backend -> backend.compile(plan));
+            if (operation.isEmpty()) {
+                return Optional.empty();
+            }
+            // Register the filter only once the entire pipeline is accepted. The standard
+            // planner owns registration if any expression or aggregate was declined.
+            DynamicFilter dynamicFilter = filter.map(expression -> getDynamicFilter(scan, expression, context)).orElse(DynamicFilter.EMPTY);
+            PhysicalOperation source = planTableScan(scan, context, dynamicFilter);
+            return Optional.of(new PhysicalOperation(
+                    new RapidsPipeline.Factory(context.getNextOperatorId(), node.getId(), plan, operation.orElseThrow()),
+                    makeLayout(node),
+                    source));
         }
 
         private Optional<OperatorFactory> rapidsPartialAggregation(AggregationNode node, PhysicalOperation source, LocalExecutionPlanContext context)
@@ -2348,6 +2399,11 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitTableScan(TableScanNode node, LocalExecutionPlanContext context)
         {
+            return planTableScan(node, context, DynamicFilter.EMPTY);
+        }
+
+        private PhysicalOperation planTableScan(TableScanNode node, LocalExecutionPlanContext context, DynamicFilter dynamicFilter)
+        {
             PlanNodeId planNodeId = node.getId();
             ImmutableList.Builder<ColumnHandle> columns = ImmutableList.builder();
             ImmutableList.Builder<Type> columnTypes = ImmutableList.builder();
@@ -2366,7 +2422,8 @@ public class LocalExecutionPlanner
                     tableCredentials,
                     columns.build(),
                     columnTypes.build(),
-                    context.getTaskContext().aggregateUserMemoryContext());
+                    context.getTaskContext().aggregateUserMemoryContext(),
+                    dynamicFilter);
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
 

@@ -59,7 +59,11 @@ the incubator vector module loaded.
 
 A fused scan uses the device batch only if the connector returns the same page
 after any required transformations. The lease ends with the synchronous scan
-call, including exceptional exits. Page-based operators coalesce small inputs
+call, including exceptional exits. A scan with a dynamic filter can feed a
+supported partial aggregate through a direct column projection. The connector
+receives the live filter, and the compiled pipeline enforces every static
+conjunct even on host pages. An unsupported projection, residual predicate or
+aggregate keeps the standard scan planning path. Page-based operators coalesce small inputs
 up to 262,144 rows or a 16 MiB builder target. Each driver has at most one batch
 in flight. Four threads serve these asynchronous pipeline operations. Join and
 scan concurrency is separate.

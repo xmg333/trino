@@ -21,6 +21,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions.Comparison;
+import io.trino.sql.ir.IrUtils;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
@@ -37,7 +38,6 @@ import java.util.stream.IntStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
-import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.ir.IrUtils.extractDisjuncts;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 
@@ -78,11 +78,16 @@ public record RapidsPipeline(List<Type> inputs, List<List<Predicate>> predicates
 
     public static Optional<RapidsPipeline> filter(List<Type> types, Expression filter, List<Expression> outputs, Map<Symbol, Integer> layout)
     {
+        return project(types, Optional.of(filter), outputs, layout);
+    }
+
+    public static Optional<RapidsPipeline> project(List<Type> types, Optional<Expression> filter, List<Expression> outputs, Map<Symbol, Integer> layout)
+    {
         if (!outputs.stream().allMatch(Reference.class::isInstance)) {
             return Optional.empty();
         }
         ImmutableList.Builder<List<Predicate>> predicates = ImmutableList.builder();
-        for (Expression conjunct : extractConjuncts(filter)) {
+        for (Expression conjunct : filter.map(IrUtils::extractConjuncts).orElseGet(List::of)) {
             ImmutableList.Builder<Predicate> alternatives = ImmutableList.builder();
             for (Expression expression : extractDisjuncts(conjunct)) {
                 if (expression instanceof IsNull(Reference reference)) {

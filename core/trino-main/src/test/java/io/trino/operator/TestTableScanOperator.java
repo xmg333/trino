@@ -20,10 +20,13 @@ import io.trino.execution.TestingPageSourceProvider;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.metadata.Split;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
+import io.trino.spi.Page;
+import io.trino.spi.connector.FixedPageSource;
 import io.trino.split.PageSourceManager;
 import io.trino.split.PageSourceProvider;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingSplit;
+import io.trino.util.DynamicFiltersTestUtil.TestingDynamicFilter;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -60,6 +63,39 @@ public class TestTableScanOperator
         executor = null;
         scheduledExecutor.shutdownNow();
         scheduledExecutor = null;
+    }
+
+    @Test
+    public void testFusedScanPassesDynamicFilterToPageSource()
+            throws Exception
+    {
+        TestingDynamicFilter dynamicFilter = new TestingDynamicFilter(1);
+        PageSourceProvider pageSourceProvider = (_, _, _, _, _, filter, memoryContext) -> {
+            assertThat(filter).isSameAs(dynamicFilter);
+            return new FixedPageSource(ImmutableList.of(new Page(BIGINT.createNullBlock())), memoryContext);
+        };
+        TableScanOperatorFactory factory = new TableScanOperatorFactory(
+                0,
+                new PlanNodeId("scan"),
+                new PlanNodeId("0"),
+                (_, _) -> pageSourceProvider,
+                TEST_TABLE_HANDLE,
+                Optional.empty(),
+                ImmutableList.of(new TestingColumnHandle("col0")),
+                ImmutableList.of(BIGINT),
+                newSimpleAggregatedMemoryContext(),
+                dynamicFilter);
+        Page output = new Page(BIGINT.createNullBlock());
+        factory.fuse(new RapidsPipeline.Factory(1, new PlanNodeId("fused"), RapidsPipeline.input(ImmutableList.of(BIGINT)), _ -> output));
+
+        try (SourceOperator operator = factory.createOperator(newDriverContext())) {
+            operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            operator.noMoreSplits();
+            assertThat(operator.getOutput()).isSameAs(output);
+        }
+        finally {
+            factory.noMoreOperators();
+        }
     }
 
     @Test

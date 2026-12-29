@@ -61,6 +61,7 @@ public class TableScanOperator
         private final Optional<ConnectorTableCredentials> tableCredentials;
         private final List<ColumnHandle> columns;
         private final List<Type> columnTypes;
+        private final DynamicFilter dynamicFilter;
         private boolean closed;
         private Optional<RapidsPipeline.Factory> pipeline = Optional.empty();
 
@@ -86,6 +87,22 @@ public class TableScanOperator
                 List<Type> columnTypes,
                 AggregatedMemoryContext pageSourceProviderMemoryContext)
         {
+            this(operatorId, planNodeId, sourceId, pageSourceProvider, table, tableCredentials, columns, columnTypes, pageSourceProviderMemoryContext, DynamicFilter.EMPTY);
+        }
+
+        public TableScanOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                PlanNodeId sourceId,
+                PageSourceProviderFactory pageSourceProvider,
+                TableHandle table,
+                Optional<ConnectorTableCredentials> tableCredentials,
+                List<ColumnHandle> columns,
+                List<Type> columnTypes,
+                AggregatedMemoryContext pageSourceProviderMemoryContext,
+                DynamicFilter dynamicFilter)
+        {
+            this.dynamicFilter = requireNonNull(dynamicFilter, "dynamicFilter is null");
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.sourceId = requireNonNull(sourceId, "sourceId is null");
@@ -116,6 +133,7 @@ public class TableScanOperator
                     tableCredentials,
                     columns);
             operator.pipeline = pipeline;
+            operator.dynamicFilter = dynamicFilter;
             pageSourceProvider.retain();
 
             if (isSourcePagesValidationEnabled(operatorContext.getSession())) {
@@ -153,6 +171,7 @@ public class TableScanOperator
     private ConnectorPageSource source;
 
     private Optional<RapidsPipeline.Factory> pipeline = Optional.empty();
+    private DynamicFilter dynamicFilter = DynamicFilter.EMPTY;
     private boolean finished;
     private boolean released;
 
@@ -294,7 +313,10 @@ public class TableScanOperator
             return null;
         }
         if (source == null) {
-            source = pageSourceProvider.createPageSource(operatorContext.getSession(), split, table, tableCredentials, columns, DynamicFilter.EMPTY, pageSourceMemoryContext::setBytes);
+            if (!dynamicFilter.getCurrentPredicate().isAll()) {
+                operatorContext.recordDynamicFilterSplitProcessed(1);
+            }
+            source = pageSourceProvider.createPageSource(operatorContext.getSession(), split, table, tableCredentials, columns, dynamicFilter, pageSourceMemoryContext::setBytes);
             if (source.isFinished()) {
                 return null;
             }
